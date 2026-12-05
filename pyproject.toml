@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "目标转可执行工作流"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "小米"}]
 
 [project.scripts]
 flow-draft = "app.cli:main"
