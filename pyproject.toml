@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flow-draft"
+version = "0.1.0"
+description = "目标转可执行工作流"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+flow-draft = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
