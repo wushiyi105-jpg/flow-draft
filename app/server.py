@@ -213,6 +213,7 @@ def runs_block(flow: dict[str, Any]) -> str:
     if not runs:
         return '<p class="muted">还没有能力运行记录。</p>'
     rows = []
+    traces = []
     for run in runs:
         output = run["output"]
         if run["capability"] == "judge":
@@ -227,7 +228,24 @@ def runs_block(flow: dict[str, Any]) -> str:
             f'<tr><td>{esc(run["capability"])}</td><td>{esc(run["provider"])}</td>'
             f'<td>{esc(summary)[:220]}</td><td>{esc(fmt_time(run["created_at"]))}</td></tr>'
         )
-    return f'<table><thead><tr><th>能力</th><th>来源</th><th>摘要</th><th>时间</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+        trace = output.get("_trace") or []
+        if trace:
+            lines = []
+            for step in trace:
+                lines.append(
+                    f'#{step.get("step")} {step.get("decision")}'
+                    f' tool={step.get("tool", "—")} reason={step.get("reason", "")}'
+                    f' termination={step.get("termination", "")}'
+                    f' observation={json.dumps(step.get("observation", {}), ensure_ascii=False)[:600]}'
+                )
+            traces.append(
+                f'<details><summary>{esc(run["capability"])} · 模型工具轨迹（{len(trace)} 步）</summary>'
+                f'<pre>{esc(chr(10).join(lines))}</pre></details>'
+            )
+    return (
+        f'<table><thead><tr><th>能力</th><th>来源</th><th>摘要</th><th>时间</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>{"".join(traces)}'
+    )
 
 
 def simulation_block(result: dict[str, Any]) -> str:
@@ -246,6 +264,10 @@ def simulation_block(result: dict[str, Any]) -> str:
     )
     if verification.get("failed"):
         evidence += f'<p class="muted">失败：{esc(", ".join(verification["failed"]))}</p>'
+    if verification.get("conflicts"):
+        evidence += f'<p class="muted">冲突：{esc(", ".join(verification["conflicts"]))}</p>'
+    if verification.get("missing"):
+        evidence += f'<p class="muted">缺失：{esc(", ".join(verification["missing"]))}</p>'
     return evidence + f'<table><thead><tr><th>#</th><th>节点</th><th>角色</th><th>SLA</th><th>累计</th></tr></thead><tbody>{rows}</tbody></table>'
 
 
@@ -255,8 +277,17 @@ def pending_block(flow: dict[str, Any], pending: dict[str, Any] | None) -> str:
     status = pending["status"]
     if status != "pending":
         return f'<div class="card"><h2>发送确认</h2><p>状态：{esc(status)}</p><p class="muted">{esc(pending["error"] or "")}</p></div>'
+    messages = json.dumps(pending.get("messages", []), ensure_ascii=False, indent=2)
+    payload = json.dumps(pending.get("payload", {}), ensure_ascii=False, indent=2)
     return f'''<div class="card" style="border-color:#f7c948;background:#fffcf2"><div class="row spread"><h2>模型发送确认</h2><span class="pill risk-medium">待确认 · {esc(pending["model"])}</span></div>
-<p>{esc(pending["preview"])}</p><p class="muted small">确认后才会发起一次网络请求；过期时间 {esc(fmt_time(pending["expires_at"]))}。已发出的上游请求不能强制终止。</p>
+<p>{esc(pending["preview"])}</p>
+<p class="small mono">流程 v{esc(pending["flow_version"])} · 修订 {esc(pending["flow_revision"])}<br>
+流程摘要 {esc(pending["flow_digest"])}<br>
+配置摘要 {esc(pending["config_digest"])}<br>
+发送摘要 {esc(pending["send_digest"])}</p>
+<p class="muted small">确认后才会发起网络请求；最多 3 步只读工具调用。过期时间 {esc(fmt_time(pending["expires_at"]))}。已发出的上游请求不能强制终止。</p>
+<details open><summary>完整初始发送消息</summary><pre>{esc(messages)}</pre></details>
+<details><summary>授权的工具输入（不会直接全部放进首条消息）</summary><pre>{esc(payload)}</pre></details>
 <div class="row"><form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/confirm"><button type="submit">确认发送</button></form>
 <form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/cancel"><button class="secondary" type="submit">取消</button></form></div></div>'''
 
@@ -271,7 +302,7 @@ def capability_forms(flow: dict[str, Any], settings: dict[str, Any]) -> str:
             extra = '<label>演练输出<textarea name="output" rows="4" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>'
         blocks.append(
             f'''<div class="cap"><h3>{esc(cap["label"])}</h3><p>{esc(cap["hint"])}</p>
-<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览" if remote else "本地运行"}</button></form></div>'''
+<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览（最多 3 步）" if remote else "本地运行"}</button></form></div>'''
         )
     return f'<div class="grid grid-2">{"".join(blocks)}</div>'
 
@@ -291,7 +322,7 @@ def page_flow(
     else:
         publish = f'''<form method="post" action="/flow/{esc(flow["id"])}/act" class="row">
 <input type="hidden" name="action" value="publish">
-<input name="note" placeholder="版本备注（可选）" style="max-width:240px;margin:0">
+<input name="note" aria-label="版本备注" placeholder="版本备注（可选）" style="max-width:240px;margin:0">
 <label class="row small" style="margin:0"><input type="checkbox" name="confirm" value="1" style="width:auto;margin:0"> 确认发布</label>
 <button class="small" type="submit">发布</button></form>'''
     archive = (
@@ -322,7 +353,7 @@ def page_flow(
 <h3>回填演练结果</h3><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
 <label>每行一个结果<textarea name="output" rows="5" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>
 <button class="small" type="submit">保存证据</button></form></div>
-<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式先出预览，确认后才发起一次调用。生成结果只作审阅参考。</p>{capability_forms(flow, settings)}</div>
+<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式先展示完整初始消息与摘要，确认后才发起最多 3 步只读工具循环。观察证据由本机按授权版本重算，模型说明只作候选。</p>{capability_forms(flow, settings)}</div>
 <div class="grid grid-2"><div class="card"><h2>版本历史</h2>{versions_block(flow)}</div><div class="card"><h2>最近运行</h2>{runs_block(flow)}</div></div>
 <div class="card"><details><summary>修订流程内容</summary><form method="post" action="/flow/{esc(flow["id"])}/edit">
 {field("title", "流程名称", result["title"])}{field("goal", "目标", result["goal"])}
@@ -363,9 +394,9 @@ def page_settings(message: str = "", kind: str = "info") -> str:
 <div class="row"><button type="submit">保存设置</button></div></form>
 <form method="post" action="/settings/check"><button class="secondary" type="submit">检查连接（不发起对话）</button></form></div>
 <div class="card"><h2>边界</h2><ul><li>Key 使用 AES-GCM 加密，密文和明文都不进入页面与导出。</li>
-<li>发送预览绑定端点、模型、Key 指纹、超时和输出上限；改 Key 后旧预览作废。</li>
+<li>发送确认展示完整初始消息、授权工具输入、流程/配置/发送三个 SHA-256，最多 3 步只读工具。</li>
 <li>待确认请求 10 分钟过期；已发出的上游请求不能强制终止。</li>
-<li>模型失败会记录失败并按本地规则生成回退结果，不会静默重试。</li></ul></div>'''
+<li>模型失败会记录失败并按本地规则生成回退结果，不会静默重试；迟到结果不会覆盖已修订流程。</li></ul></div>'''
     return layout("设置", body, "settings", settings)
 
 
@@ -374,7 +405,7 @@ def page_help() -> str:
 <ol><li>新建草稿，填写单起点、单终点和有依赖的节点。</li><li>看发布前检查与风险建议，必要时修订。</li><li>生成演练顺序，把真实或合成演练的 PASS/FAIL 回填。</li><li>演练通过后勾选确认并发布，系统保存不可变版本快照。</li></ol></div>
 <div class="card"><h2>节点格式</h2><p class="mono">名称 | 角色 | 依赖1,依赖2 | SLA分钟 | start/action/approval/end/notify</p>
 <p>依赖留空表示起点；没有后续节点表示终点。系统要求恰好一个起点和一个终点，循环依赖会被阻断。</p></div>
-<div class="card"><h2>不声称的能力</h2><ul><li>不连接真实退款、支付或工单系统。</li><li>不执行资金动作，也不替代真实审批。</li><li>本地能力是确定性规则，不是大模型。</li><li>BYOK 只验证了合成 HTTP 端点，不等于商用验收。</li></ul></div>'''
+<div class="card"><h2>不声称的能力</h2><ul><li>不连接真实退款、支付或工单系统。</li><li>不执行资金动作，也不替代真实审批。</li><li>本地能力是确定性规则，不是大模型。</li><li>BYOK 只验证了合成 HTTP 端点，不等于商用验收。</li><li>模型只能读取四个登记工具并解释候选；观察证据始终由本机按授权版本和 PASS/FAIL 文本重算。</li></ul></div>'''
     return layout("帮助", body, "help")
 
 
@@ -392,7 +423,7 @@ def _flash_redirect(path: str, message: str, kind: str = "info") -> tuple[int, s
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "FlowDraft/0.2"
+    server_version = "FlowDraft/0.3"
 
     def _send(self, code: int, body: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode("utf-8")
@@ -523,11 +554,14 @@ class Handler(BaseHTTPRequestHandler):
                 if settings.get("provider_mode") != "byok":
                     raise ValueError("当前不是 BYOK 模式")
                 key = STORE.get_api_key()
-                messages = ai.messages_for(flow["result"], match.group(2), form)
-                preview = ai.preview_text(flow["result"], match.group(2), settings)
+                result = flow["result"]
+                messages = ai.messages_for(result, match.group(2), form)
+                preview = ai.preview_text(result, match.group(2), settings)
                 request = ai.request_for(settings, messages)
                 request["base_url"] = settings["base_url"]
                 request["key_fingerprint"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                request["capability"] = match.group(2)
+                request["flow_digest"] = STORE.flow_digest(result)
                 pending = STORE.create_pending(
                     flow["id"],
                     match.group(2),
@@ -538,6 +572,13 @@ class Handler(BaseHTTPRequestHandler):
                     provider="byok",
                     model=settings["model_name"],
                     daily_limit=int(settings["daily_run_limit"]),
+                    flow_snapshot=result,
+                    flow_version=int(result.get("version", 0)),
+                    flow_revision=int(result.get("revision", 0)),
+                    flow_digest_value=STORE.flow_digest(result),
+                    config_digest=STORE.config_digest(),
+                    config_snapshot=STORE.config_snapshot(),
+                    send_digest_value=ai.send_digest(messages),
                 )
                 return self._send(*_redirect(f'/flow/{flow["id"]}?pending={pending["id"]}'))
             match = re.fullmatch(r"/flow/([a-f0-9]{12})/pending/([a-f0-9]{12})/cancel", path)
@@ -579,52 +620,91 @@ class Handler(BaseHTTPRequestHandler):
         settings = STORE.get_settings()
         pending = STORE.claim_pending(pending_id, flow_id, int(settings["daily_run_limit"]))
         request = pending["request"]
+        snapshot = pending["flow_snapshot"]
+        capability = pending["capability"]
+        payload = pending["payload"]
         try:
             key = STORE.get_api_key()
             fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
             if fingerprint != request.get("key_fingerprint"):
                 raise ValueError("API Key 已在预览后更改，旧发送确认作废")
-            response = model.complete(
-                base_url=request["base_url"],
-                api_key=key,
-                model=request["model"],
-                messages=request["messages"],
+            if STORE.config_digest() != pending["config_digest"]:
+                raise ValueError("模型配置在预览后更改，旧发送确认作废")
+
+            def complete(*, messages: list[dict[str, str]], max_tokens: int):
+                return model.complete(
+                    base_url=request["base_url"],
+                    api_key=key,
+                    model=request["model"],
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    timeout=float(request["timeout"]),
+                )
+
+            loop_output = ai.run_model_loop(
+                snapshot,
+                capability,
+                payload,
+                complete=complete,
                 max_tokens=int(request["max_tokens"]),
-                timeout=float(request["timeout"]),
+                max_steps=int(request.get("max_steps", ai.MAX_MODEL_STEPS)),
             )
-            output = ai.result_from_model(response, pending["capability"], flow["result"])
+            usage = loop_output.get("_usage", {})
+            verification = None
+            if capability == "observe":
+                actual = domain.observe(snapshot, str(payload.get("output", "")))
+                verification = dict(actual)
+                output = {
+                    **actual,
+                    "model_notes": loop_output.get("notes", []),
+                    "model_claim": loop_output.get("model_claim", {}),
+                    "_trace": loop_output.get("_trace", []),
+                    "_usage": usage,
+                    "_meta": {"provider": "byok", "model": request["model"]},
+                }
+            elif capability == "judge":
+                output = domain.govern_judge(loop_output, snapshot)
+                output["_trace"] = loop_output.get("_trace", [])
+                output["_usage"] = usage
+                output["_meta"] = {"provider": "byok", "model": request["model"]}
+            else:
+                output = loop_output
+                output["_meta"] = {"provider": "byok", "model": request["model"]}
+            record = STORE.finalize_pending(
+                pending_id,
+                flow_id,
+                flow_digest_value=pending["flow_digest"],
+                capability=capability,
+                payload=payload,
+                output=output,
+                provider="byok",
+                model=request["model"],
+                latency_ms=int(usage.get("latency_ms", 0)),
+                input_tokens=int(usage.get("input_tokens", 0)),
+                output_tokens=int(usage.get("output_tokens", 0)),
+                verification=verification,
+            )
+            if record is None:
+                return self._send(
+                    *_flash_redirect(f"/flow/{flow_id}", "模型调用期间流程已变更，结果未写入；请重新预览", "error")
+                )
         except Exception as exc:  # noqa: BLE001 - every provider/parse failure gets a visible local fallback
-            STORE.fail_pending(pending_id, str(exc))
-            fallback = domain.capability(flow["result"], pending["capability"], pending["payload"])
-            STORE.save_run(flow_id, pending["capability"], pending["payload"], fallback, provider="local-fallback")
-            result = dict(flow["result"])
-            result["last_capability_error"] = f"{pending['capability']}: {str(exc)[:500]}"
-            if pending["capability"] == "observe" and fallback.get("status"):
-                result["verification"] = fallback
-            STORE.update_flow(flow_id, result)
-            return self._send(*_flash_redirect(f"/flow/{flow_id}", f"模型失败，已回退本地能力：{exc}", "error"))
-        STORE.save_run(
-            flow_id,
-            pending["capability"],
-            pending["payload"],
-            output,
-            provider="byok",
-            model=request["model"],
-            latency_ms=response.latency_ms,
-            input_tokens=response.input_tokens,
-            output_tokens=response.output_tokens,
-        )
-        STORE.complete_pending(pending_id)
-        if pending["capability"] == "observe" and output.get("status"):
-            result = dict(flow["result"])
-            result["verification"] = {
-                "status": output["status"],
-                "passed": output.get("passed", []),
-                "failed": output.get("failed", []),
-                "missing": output.get("missing", []),
-                "notes": output.get("notes", []),
-            }
-            STORE.update_flow(flow_id, result)
+            fallback = domain.capability(snapshot, capability, payload)
+            verification = dict(fallback) if capability == "observe" else None
+            wrote = STORE.fail_pending_with_fallback(
+                pending_id,
+                flow_id,
+                error=str(exc),
+                flow_digest_value=pending["flow_digest"],
+                capability=capability,
+                payload=payload,
+                fallback=fallback,
+                verification=verification,
+            )
+            suffix = "" if wrote else "；流程已变更，回退结果也未写入"
+            return self._send(
+                *_flash_redirect(f"/flow/{flow_id}", f"模型失败，已回退本地能力：{exc}{suffix}", "error")
+            )
         return self._send(*_flash_redirect(f"/flow/{flow_id}", "模型调用完成，结果已保存", "success"))
 
     def log_message(self, fmt: str, *args: Any) -> None:

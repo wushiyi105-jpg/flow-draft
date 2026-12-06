@@ -46,7 +46,7 @@ def probe(base_url: str, api_key: str, timeout: float) -> None:
     request = urllib.request.Request(
         base + "/models",
         method="GET",
-        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "flow-draft/0.2"},
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "flow-draft/0.3"},
     )
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -91,7 +91,7 @@ def complete(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "flow-draft/0.2",
+            "User-Agent": "flow-draft/0.3",
         },
     )
     started = time.monotonic()
@@ -131,4 +131,3 @@ def complete(
         output_tokens=max(0, output_tokens),
         latency_ms=latency_ms,
     )
-

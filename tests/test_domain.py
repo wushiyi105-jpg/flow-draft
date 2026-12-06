@@ -77,21 +77,53 @@ class FlowDraftDomainTest(unittest.TestCase):
         result = domain.create(flow())
         with self.assertRaisesRegex(ValueError, "勾选确认"):
             domain.act({"result": result}, "publish", {})
-        published = domain.act({"result": result}, "publish", {"confirm": "1", "note": "首发"})
+        with self.assertRaisesRegex(ValueError, "演练证据"):
+            domain.act({"result": result}, "publish", {"confirm": "1"})
+        observed = domain.act(
+            {"result": result},
+            "observe",
+            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+        )
+        published = domain.act({"result": observed}, "publish", {"confirm": "1", "note": "首发"})
         self.assertEqual(published["version"], 1)
         self.assertEqual(published["status"], "published")
         with self.assertRaisesRegex(ValueError, "已发布"):
             domain.act({"result": published}, "publish", {"confirm": "1"})
 
+    def test_publish_rejects_stale_evidence(self):
+        result = domain.create(flow())
+        observed = domain.act(
+            {"result": result},
+            "observe",
+            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+        )
+        stale = dict(observed)
+        stale["verification"] = dict(observed["verification"])
+        stale["verification"]["order"] = list(reversed(observed["order"]))
+        with self.assertRaisesRegex(ValueError, "节点顺序"):
+            domain.act({"result": stale}, "publish", {"confirm": "1"})
+
     def test_revise_then_publish_v2(self):
         result = domain.create(flow())
-        published = domain.act({"result": result}, "publish", {"confirm": "1"})
+        observed = domain.act(
+            {"result": result},
+            "observe",
+            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+        )
+        published = domain.act({"result": observed}, "publish", {"confirm": "1"})
         revised = domain.revise({"result": published}, flow(goal="新的目标"))
         self.assertEqual(revised["status"], "draft")
         self.assertEqual(revised["version"], 1)
         self.assertEqual(revised["revision"], 1)
         self.assertEqual(revised["verification"]["status"], "unverified")
-        v2 = domain.act({"result": revised}, "publish", {"confirm": "1"})
+        with self.assertRaisesRegex(ValueError, "演练证据"):
+            domain.act({"result": revised}, "publish", {"confirm": "1"})
+        observed2 = domain.act(
+            {"result": revised},
+            "observe",
+            {"output": "\n".join(f"PASS {name}" for name in revised["order"])},
+        )
+        v2 = domain.act({"result": observed2}, "publish", {"confirm": "1"})
         self.assertEqual(v2["version"], 2)
 
     def test_simulation_is_cumulative(self):
@@ -106,10 +138,36 @@ class FlowDraftDomainTest(unittest.TestCase):
         passed = domain.observe(result, all_pass)
         self.assertEqual(passed["status"], "passed")
         self.assertEqual(passed["missing"], [])
+        self.assertEqual(passed["order"], result["order"])
+        self.assertEqual(passed["flow_version"], 0)
         failed = domain.observe(result, "PASS 提交退款申请\nFAIL 主管审批 - 审批人请假")
         self.assertEqual(failed["status"], "failed")
         self.assertIn("主管审批", failed["failed"])
         self.assertTrue(failed["missing"])
+        self.assertIn("审批人请假", " ".join(failed["notes"]))
+
+    def test_observe_conflict_and_unknown_are_not_passed(self):
+        result = domain.create(flow())
+        conflict = domain.observe(result, "PASS 提交退款申请\nFAIL 提交退款申请 - 冲突")
+        self.assertEqual(conflict["status"], "failed")
+        self.assertIn("提交退款申请", conflict["conflicts"])
+        self.assertNotIn("提交退款申请", conflict["passed"])
+        unknown = domain.observe(result, "PASS 不存在的节点")
+        self.assertEqual(unknown["status"], "unverified")
+        self.assertEqual(unknown["unknown"], ["不存在的节点"])
+        self.assertEqual(len(unknown["missing"]), len(result["order"]))
+        mixed = domain.observe(
+            result,
+            "\n".join(f"PASS {name}" for name in result["order"]) + "\nPASS 不存在的节点",
+        )
+        self.assertEqual(mixed["status"], "partial")
+        self.assertIn("不存在的节点", mixed["unknown"])
+
+    def test_model_judge_cannot_exceed_deterministic_gate(self):
+        result = domain.create(flow())
+        governed = domain.govern_judge({"verdict": "ready", "reason": "模型自称通过"}, result)
+        self.assertEqual(governed["verdict"], "review")
+        self.assertIn("演练", governed["reason"])
 
     def test_local_capabilities(self):
         result = domain.create(flow())

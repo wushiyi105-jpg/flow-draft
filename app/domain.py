@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
 TITLE = "Flow Draft"
 TAGLINE = "把退款审批目标拆成可追溯的版本化流程，在发布前做拓扑、风险与演练校验。"
 KIND = "refund_workflow"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "判断流程是否可以进入发布评审"},
     {"key": "explain", "label": "解释", "hint": "解释关键路径、瓶颈和风险来源"},
@@ -32,6 +35,12 @@ DEFAULT_NODES = (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def digest(value: Any) -> str:
+    """Stable SHA-256 for snapshots and send payloads (no secret material)."""
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _parse_int(raw: Any, label: str, default: int, low: int, high: int) -> int:
@@ -310,50 +319,72 @@ def simulate(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def observe(result: dict[str, Any], output: str) -> dict[str, Any]:
-    names = {node["name"] for node in result["nodes"]}
-    passed: list[str] = []
-    failed: list[str] = []
+    """Recompute evidence from the authorized node list and actual PASS/FAIL text.
+
+    Model prose is never an input here.  A node that is absent, unknown or both
+    PASS and FAIL cannot contribute a passing observation.
+    """
+    order = [str(name) for name in result.get("order", [])]
+    names = {str(node["name"]) for node in result.get("nodes", [])}
+    pass_hits: set[str] = set()
+    fail_hits: set[str] = set()
     notes: list[str] = []
+    unknown: list[str] = []
     for line_no, line in enumerate(str(output).splitlines(), 1):
         text = line.strip()
         if not text:
             continue
-        upper = text.upper()
-        if upper.startswith("PASS "):
-            name = text[5:].strip()
-            if name not in names:
-                notes.append(f"第 {line_no} 行节点不存在：{name}")
-            elif name not in passed:
-                passed.append(name)
-        elif upper.startswith("FAIL "):
-            rest = text[5:].strip()
-            name = rest.split(" - ", 1)[0].strip()
-            reason = rest.split(" - ", 1)[1].strip() if " - " in rest else ""
-            if name not in names:
-                notes.append(f"第 {line_no} 行节点不存在：{name}")
-            elif name not in failed:
-                failed.append(name)
+        match = re.match(r"^(PASS|FAIL)\s+(.+)$", text, re.IGNORECASE)
+        if not match:
+            continue
+        verb = match.group(1).upper()
+        rest = match.group(2).strip()
+        if verb == "FAIL":
+            name, reason = (rest.split(" - ", 1) + [""])[:2]
+            name = name.strip()
+            reason = reason.strip()
+        else:
+            name = rest
+            reason = ""
+        if name not in names:
+            unknown.append(name)
+            notes.append(f"第 {line_no} 行节点不存在：{name}")
+            continue
+        if verb == "PASS":
+            pass_hits.add(name)
+        else:
+            fail_hits.add(name)
             if reason:
                 notes.append(f"{name}: {reason}")
+        if name in pass_hits and name in fail_hits:
+            notes.append(f"同一节点同时出现 PASS 和 FAIL：{name}")
 
-    missing = [name for name in result["order"] if name not in passed and name not in failed]
+    conflicts = [name for name in order if name in pass_hits and name in fail_hits]
+    failed = [name for name in order if name in fail_hits]
+    passed = [name for name in order if name in pass_hits and name not in fail_hits]
+    missing = [name for name in order if name not in pass_hits and name not in fail_hits]
     if failed:
         status = "failed"
-    elif passed and not missing:
+    elif passed and not missing and not unknown:
         status = "passed"
     elif passed:
         status = "partial"
     else:
         status = "unverified"
-    verification = {
+    return {
         "status": status,
         "passed": passed,
         "failed": failed,
         "missing": missing,
+        "conflicts": conflicts,
+        "unknown": unknown,
         "notes": notes,
+        "order": order,
+        "flow_version": int(result.get("version", 0)),
+        "flow_revision": int(result.get("revision", 0)),
         "observed_at": _now(),
+        "parser": "deterministic-local",
     }
-    return verification
 
 
 def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, Any]:
@@ -364,8 +395,15 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
             raise ValueError("发布前必须勾选确认")
         if result.get("status") == "published" and not int(result.get("revision", 0)):
             raise ValueError("当前版本已发布；修改内容请先修订，再发布新版本")
-        if result.get("verification", {}).get("status") == "failed":
-            raise ValueError("最近一次演练失败，修复前不能发布")
+        verification = result.get("verification", {})
+        if verification.get("status") != "passed":
+            raise ValueError("演练证据未完整通过，不能发布")
+        if verification.get("order") != result.get("order"):
+            raise ValueError("演练证据与当前节点顺序不一致，请重新观察")
+        if int(verification.get("flow_version", -1)) != int(result.get("version", 0)):
+            raise ValueError("演练证据属于旧版本，请重新观察")
+        if int(verification.get("flow_revision", -1)) != int(result.get("revision", 0)):
+            raise ValueError("演练证据属于旧修订，请重新观察")
         result["version"] = int(result.get("version", 0)) + 1
         result["status"] = "published"
         result["revision"] = 0
@@ -421,6 +459,23 @@ def judge(result: dict[str, Any]) -> dict[str, Any]:
     if warned:
         evidence.append("待关注：" + "、".join(check["label"] for check in warned))
     return {"verdict": verdict, "reason": reason, "evidence": evidence}
+
+
+def govern_judge(candidate: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """The model may explain, but cannot make the deterministic gate more permissive."""
+    baseline = judge(result)
+    output = {
+        "verdict": str(candidate.get("verdict", "")),
+        "reason": str(candidate.get("reason", ""))[:500],
+        "evidence": [str(item)[:300] for item in candidate.get("evidence", [])][:6],
+    }
+    if output["verdict"] not in {"ready", "review", "blocked"}:
+        output["verdict"] = baseline["verdict"]
+    rank = {"blocked": 0, "review": 1, "ready": 2}
+    if rank[output["verdict"]] > rank[baseline["verdict"]]:
+        output["verdict"] = baseline["verdict"]
+        output["reason"] = (output["reason"] + "；" if output["reason"] else "") + baseline["reason"]
+    return output
 
 
 def explain(result: dict[str, Any]) -> dict[str, Any]:

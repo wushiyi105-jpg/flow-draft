@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -26,6 +27,10 @@ def _id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+class FlowConflictError(ValueError):
+    """The authorized flow or configuration changed before the pending run could finish."""
+
+
 class Store:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or os.environ.get("APP_DB", "data/app.db"))
@@ -47,6 +52,21 @@ class Store:
             conn.commit()
         finally:
             conn.close()
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    @staticmethod
+    def canonical_digest(value: Any) -> str:
+        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def flow_digest(cls, result: dict[str, Any]) -> str:
+        return cls.canonical_digest(result)
 
     def _init(self) -> None:
         with self._db() as conn:
@@ -102,6 +122,13 @@ class Store:
                     expires_at TEXT NOT NULL,
                     started_at TEXT,
                     finished_at TEXT,
+                    flow_version INTEGER NOT NULL DEFAULT 0,
+                    flow_revision INTEGER NOT NULL DEFAULT 0,
+                    flow_digest TEXT NOT NULL DEFAULT '',
+                    config_digest TEXT NOT NULL DEFAULT '',
+                    send_digest TEXT NOT NULL DEFAULT '',
+                    flow_snapshot TEXT NOT NULL DEFAULT '{}',
+                    config_snapshot TEXT NOT NULL DEFAULT '{}',
                     FOREIGN KEY(flow_id) REFERENCES flows(id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS settings (
@@ -115,6 +142,13 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_pending_flow ON pending_runs(flow_id, created_at DESC);
                 """
             )
+            self._ensure_column(conn, "pending_runs", "flow_version", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "pending_runs", "flow_revision", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "pending_runs", "flow_digest", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "pending_runs", "config_digest", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "pending_runs", "send_digest", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "pending_runs", "flow_snapshot", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(conn, "pending_runs", "config_snapshot", "TEXT NOT NULL DEFAULT '{}'")
             legacy = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='records'"
             ).fetchone()
@@ -271,7 +305,7 @@ class Store:
                 ).fetchall()
         return [self._run(row) for row in rows]
 
-    def get_settings(self) -> dict[str, Any]:
+    def _settings_from_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
         defaults: dict[str, Any] = {
             "provider_mode": "local-simulation",
             "model_name": "flow-draft-local",
@@ -283,8 +317,7 @@ class Store:
             "daily_run_limit": 20,
             "has_api_key": False,
         }
-        with self._db() as conn:
-            rows = conn.execute("SELECT key,value FROM settings").fetchall()
+        rows = conn.execute("SELECT key,value FROM settings").fetchall()
         has_key = False
         for row in rows:
             key = row["key"]
@@ -298,6 +331,59 @@ class Store:
             defaults[key] = value
         defaults["has_api_key"] = has_key
         return defaults
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._db() as conn:
+            return self._settings_from_conn(conn)
+
+    def _key_fingerprint_from_conn(self, conn: sqlite3.Connection) -> str:
+        row = conn.execute("SELECT value FROM settings WHERE key='api_key_fingerprint'").fetchone()
+        if row:
+            try:
+                return str(json.loads(row["value"]))
+            except json.JSONDecodeError:
+                return str(row["value"])
+        row = conn.execute("SELECT value FROM settings WHERE key='api_key_enc'").fetchone()
+        if not row:
+            return ""
+        try:
+            key = security.decrypt_secret(json.loads(row["value"]), self.key_path)
+        except Exception:  # noqa: BLE001 - missing/corrupt key is treated as no fingerprint
+            return ""
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def key_fingerprint(self) -> str:
+        with self._db() as conn:
+            return self._key_fingerprint_from_conn(conn)
+
+    def _config_digest_from_conn(self, conn: sqlite3.Connection) -> str:
+        settings = self._settings_from_conn(conn)
+        payload = {
+            "provider_mode": settings.get("provider_mode"),
+            "base_url": settings.get("base_url"),
+            "model_name": settings.get("model_name"),
+            "timeout_seconds": int(settings.get("timeout_seconds", 0)),
+            "max_output_tokens": int(settings.get("max_output_tokens", 0)),
+            "daily_run_limit": int(settings.get("daily_run_limit", 0)),
+            "key_fingerprint": self._key_fingerprint_from_conn(conn),
+        }
+        return self.canonical_digest(payload)
+
+    def config_digest(self) -> str:
+        with self._db() as conn:
+            return self._config_digest_from_conn(conn)
+
+    def config_snapshot(self) -> dict[str, Any]:
+        settings = self.get_settings()
+        return {
+            "provider_mode": settings.get("provider_mode"),
+            "base_url": settings.get("base_url"),
+            "model_name": settings.get("model_name"),
+            "timeout_seconds": int(settings.get("timeout_seconds", 0)),
+            "max_output_tokens": int(settings.get("max_output_tokens", 0)),
+            "daily_run_limit": int(settings.get("daily_run_limit", 0)),
+            "key_fingerprint": self.key_fingerprint(),
+        }
 
     @staticmethod
     def _int_setting(values: dict[str, Any], key: str, current: Any, low: int, high: int) -> int:
@@ -327,7 +413,7 @@ class Store:
                 raise ValueError("BYOK 端点必须是 http:// 或 https:// 地址")
             if not model_name or model_name == "flow-draft-local":
                 raise ValueError("BYOK 模式必须填写真实模型名称")
-            if not api_key and not current.get("has_api_key"):
+            if not api_key and (clear_key or not current.get("has_api_key")):
                 raise ValueError("BYOK 模式必须先保存 API Key")
         normalized: dict[str, Any] = {
             "provider_mode": mode,
@@ -349,14 +435,21 @@ class Store:
             if api_key:
                 encrypted = security.encrypt_secret(api_key, self.key_path)
                 hint = "••••" + api_key[-4:] if len(api_key) >= 8 else "已保存"
-                for key, value in (("api_key_enc", encrypted), ("key_hint", hint)):
+                fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+                for key, value in (
+                    ("api_key_enc", encrypted),
+                    ("key_hint", hint),
+                    ("api_key_fingerprint", fingerprint),
+                ):
                     conn.execute(
                         "INSERT INTO settings (key,value,updated_at) VALUES (?,?,?)"
                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
                         (key, json.dumps(value, ensure_ascii=False), now),
                     )
             elif clear_key:
-                conn.execute("DELETE FROM settings WHERE key IN ('api_key_enc','key_hint')")
+                conn.execute(
+                    "DELETE FROM settings WHERE key IN ('api_key_enc','key_hint','api_key_fingerprint')"
+                )
         return self.get_settings()
 
     def get_api_key(self) -> str:
@@ -366,15 +459,18 @@ class Store:
             raise ValueError("还没有保存 BYOK API Key")
         return security.decrypt_secret(json.loads(row["value"]), self.key_path)
 
-    def remote_attempts_today(self) -> int:
+    def _remote_attempts_today_from_conn(self, conn: sqlite3.Connection) -> int:
         today = datetime.now(timezone.utc).date().isoformat()
-        with self._db() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM pending_runs WHERE provider='byok'"
-                " AND status IN ('running','failed','completed') AND substr(created_at,1,10)=?",
-                (today,),
-            ).fetchone()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM pending_runs WHERE provider='byok'"
+            " AND status IN ('running','failed','completed') AND substr(created_at,1,10)=?",
+            (today,),
+        ).fetchone()
         return int(row["n"])
+
+    def remote_attempts_today(self) -> int:
+        with self._db() as conn:
+            return self._remote_attempts_today_from_conn(conn)
 
     def _recover_pending(self) -> None:
         now = datetime.now(timezone.utc)
@@ -403,15 +499,37 @@ class Store:
         provider: str,
         model: str,
         daily_limit: int,
+        flow_snapshot: dict[str, Any] | None = None,
+        flow_version: int = 0,
+        flow_revision: int = 0,
+        flow_digest_value: str = "",
+        config_digest: str = "",
+        config_snapshot: dict[str, Any] | None = None,
+        send_digest_value: str = "",
     ) -> dict[str, Any]:
-        if self.remote_attempts_today() >= daily_limit:
-            raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
         run_id = _id()
         now = _now()
+        send_digest_value = send_digest_value or self.canonical_digest(messages)
+        flow_snapshot = flow_snapshot or {}
+        config_snapshot = config_snapshot or {}
         with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._remote_attempts_today_from_conn(conn) >= daily_limit:
+                raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
+            row = conn.execute("SELECT result FROM flows WHERE id=?", (flow_id,)).fetchone()
+            if not row:
+                raise ValueError("流程不存在")
+            current = json.loads(row["result"])
+            current_digest = self.flow_digest(current)
+            expected = flow_digest_value or (
+                self.flow_digest(flow_snapshot) if flow_snapshot else current_digest
+            )
+            if expected and current_digest != expected:
+                raise FlowConflictError("流程在生成预览后已变更，请重新预览")
             conn.execute(
-                "INSERT INTO pending_runs (id,flow_id,capability,payload,messages,preview,request_json,provider,model,status,error,created_at,expires_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_runs (id,flow_id,capability,payload,messages,preview,request_json,provider,model,status,error,created_at,expires_at,"
+                "flow_version,flow_revision,flow_digest,config_digest,send_digest,flow_snapshot,config_snapshot)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     run_id,
                     flow_id,
@@ -426,6 +544,13 @@ class Store:
                     "",
                     now,
                     _later(10),
+                    int(flow_version),
+                    int(flow_revision),
+                    expected,
+                    config_digest,
+                    send_digest_value,
+                    json.dumps(flow_snapshot, ensure_ascii=False),
+                    json.dumps(config_snapshot, ensure_ascii=False),
                 ),
             )
         return self.get_pending(run_id, flow_id)  # type: ignore[return-value]
@@ -455,8 +580,34 @@ class Store:
                 raise ValueError(f"这次发送已是 {row['status']} 状态，不能重复确认")
             if row["expires_at"] <= now:
                 raise ValueError("发送确认已过期，请重新发起")
-            if self.remote_attempts_today() >= daily_limit:
+            if self._remote_attempts_today_from_conn(conn) >= daily_limit:
                 raise ValueError(f"今日 BYOK 调用预算已用完（上限 {daily_limit} 次）")
+
+            def reject(message: str) -> None:
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=? WHERE id=? AND status='pending'",
+                    (message[:1200], now, run_id),
+                )
+                conn.commit()
+                raise FlowConflictError(message)
+
+            flow_row = conn.execute("SELECT result FROM flows WHERE id=?", (flow_id,)).fetchone()
+            if not flow_row:
+                reject("流程不存在，发送确认作废")
+            current_flow = json.loads(flow_row["result"])
+            current_digest = self.flow_digest(current_flow)
+            if row["flow_digest"] and current_digest != row["flow_digest"]:
+                reject("流程在预览后已变更，发送确认作废；请重新预览")
+            current_config = self._config_digest_from_conn(conn)
+            if row["config_digest"] and current_config != row["config_digest"]:
+                reject("模型配置或 API Key 在预览后已变更，发送确认作废；请重新预览")
+            try:
+                sent = json.loads(row["messages"])
+                sent_digest = self.canonical_digest(sent)
+            except (TypeError, json.JSONDecodeError):
+                sent_digest = ""
+            if row["send_digest"] and sent_digest != row["send_digest"]:
+                reject("发送内容与预览摘要不一致，发送确认作废")
             conn.execute(
                 "UPDATE pending_runs SET status='running', started_at=? WHERE id=? AND status='pending'",
                 (now, run_id),
@@ -465,6 +616,129 @@ class Store:
         if not claimed or claimed["status"] != "running":
             raise ValueError("发送确认未能领取，请刷新后重试")
         return claimed
+
+    def finalize_pending(
+        self,
+        run_id: str,
+        flow_id: str,
+        *,
+        flow_digest_value: str,
+        capability: str,
+        payload: dict[str, Any],
+        output: dict[str, Any],
+        provider: str,
+        model: str,
+        latency_ms: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        verification: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Write a run and (for observe) evidence only if the authorized flow is unchanged."""
+        rid = _id()
+        now = _now()
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute(
+                "SELECT * FROM pending_runs WHERE id=? AND flow_id=?", (run_id, flow_id)
+            ).fetchone()
+            if not pending or pending["status"] != "running":
+                raise ValueError("发送确认不在执行状态，不能写入结果")
+            expected = flow_digest_value or pending["flow_digest"]
+            flow_row = conn.execute("SELECT result FROM flows WHERE id=?", (flow_id,)).fetchone()
+            current = json.loads(flow_row["result"]) if flow_row else None
+            if not current or self.flow_digest(current) != expected:
+                conn.execute(
+                    "UPDATE pending_runs SET status='failed', error=?, finished_at=? WHERE id=?",
+                    ("模型调用期间流程已变更，结果未写入；请重新观察或修订后再预览", now, run_id),
+                )
+                conn.commit()
+                return None
+            conn.execute(
+                "INSERT INTO ai_runs (id,flow_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    flow_id,
+                    capability,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(output, ensure_ascii=False),
+                    provider,
+                    model,
+                    max(0, int(latency_ms)),
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    now,
+                ),
+            )
+            if verification is not None:
+                current["verification"] = verification
+                conn.execute(
+                    "UPDATE flows SET result=?, updated_at=? WHERE id=?",
+                    (json.dumps(current, ensure_ascii=False), now, flow_id),
+                )
+            conn.execute(
+                "UPDATE pending_runs SET status='completed', error='', finished_at=? WHERE id=?",
+                (now, run_id),
+            )
+        return self.get_run(rid)
+
+    def fail_pending_with_fallback(
+        self,
+        run_id: str,
+        flow_id: str,
+        *,
+        error: str,
+        flow_digest_value: str,
+        capability: str,
+        payload: dict[str, Any],
+        fallback: dict[str, Any],
+        verification: dict[str, Any] | None = None,
+    ) -> bool:
+        """Mark failure and optionally write a local fallback, guarded by the same snapshot."""
+        rid = _id()
+        now = _now()
+        with self._db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute(
+                "SELECT * FROM pending_runs WHERE id=? AND flow_id=?", (run_id, flow_id)
+            ).fetchone()
+            if not pending or pending["status"] != "running":
+                raise ValueError("发送确认不在执行状态，不能写入失败回退")
+            conn.execute(
+                "UPDATE pending_runs SET status='failed', error=?, finished_at=? WHERE id=?",
+                (str(error)[:1200], now, run_id),
+            )
+            expected = flow_digest_value or pending["flow_digest"]
+            flow_row = conn.execute("SELECT result FROM flows WHERE id=?", (flow_id,)).fetchone()
+            current = json.loads(flow_row["result"]) if flow_row else None
+            if not current or self.flow_digest(current) != expected:
+                conn.commit()
+                return False
+            conn.execute(
+                "INSERT INTO ai_runs (id,flow_id,capability,input,output,provider,model,latency_ms,input_tokens,output_tokens,created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    flow_id,
+                    capability,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(fallback, ensure_ascii=False),
+                    "local-fallback",
+                    "",
+                    0,
+                    0,
+                    0,
+                    now,
+                ),
+            )
+            if verification is not None:
+                current["verification"] = verification
+                conn.execute(
+                    "UPDATE flows SET result=?, updated_at=? WHERE id=?",
+                    (json.dumps(current, ensure_ascii=False), now, flow_id),
+                )
+            conn.commit()
+            return True
 
     def complete_pending(self, run_id: str) -> None:
         with self._db() as conn:
@@ -570,4 +844,11 @@ class Store:
             "expires_at": row["expires_at"],
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
+            "flow_version": row["flow_version"],
+            "flow_revision": row["flow_revision"],
+            "flow_digest": row["flow_digest"],
+            "config_digest": row["config_digest"],
+            "send_digest": row["send_digest"],
+            "flow_snapshot": json.loads(row["flow_snapshot"]),
+            "config_snapshot": json.loads(row["config_snapshot"]),
         }

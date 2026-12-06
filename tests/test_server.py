@@ -19,6 +19,8 @@ class ModelStub(BaseHTTPRequestHandler):
     probes: ClassVar[int] = 0
     delay: ClassVar[float] = 0.0
     fail: ClassVar[bool] = False
+    hold: ClassVar[threading.Event | None] = None
+    entered: ClassVar[threading.Event | None] = None
 
     def _json(self, code, payload):
         data = json.dumps(payload).encode()
@@ -38,18 +40,51 @@ class ModelStub(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).requests.append({"body": body, "auth": self.headers.get("Authorization", "")})
+        if type(self).entered:
+            type(self).entered.set()
+        if type(self).hold:
+            type(self).hold.wait(5)
         if type(self).delay:
             time.sleep(type(self).delay)
         if type(self).fail:
             return self._json(500, {"error": "synthetic failure"})
-        task = json.loads(body["messages"][1]["content"])["task"]
-        outputs = {
-            "judge": {"verdict": "review", "reason": "合成端点判断", "evidence": ["合成证据"]},
-            "explain": {"narrative": "合成解释", "bottleneck": "主管审批", "critical_path": ["提交退款申请"], "findings": []},
-            "generate": {"checklist": ["核对订单"], "cases": [{"name": "超限", "input": "20000", "expected": "复核"}]},
-            "observe": {"status": "partial", "passed": ["提交退款申请"], "failed": [], "notes": ["合成观察"]},
-        }
-        content = json.dumps(outputs.get(task, {"text": "ok"}), ensure_ascii=False)
+        task = json.loads(body["messages"][1]["content"]).get("task", "judge")
+        initial = len(body["messages"]) == 2
+        if initial:
+            tool = {
+                "judge": "read_checks",
+                "observe": "read_validation_output",
+                "explain": "read_flow",
+                "generate": "read_flow",
+            }.get(task, "read_flow")
+            content = json.dumps(
+                {"action": "tool", "tool": tool, "arguments": {}, "reason": "合成端点先读授权观察"},
+                ensure_ascii=False,
+            )
+        else:
+            results = {
+                "judge": {"verdict": "review", "reason": "合成端点判断", "evidence": ["合成证据"]},
+                "explain": {
+                    "narrative": "合成解释",
+                    "bottleneck": "主管审批",
+                    "critical_path": ["提交退款申请"],
+                    "findings": [],
+                },
+                "generate": {
+                    "checklist": ["核对订单"],
+                    "cases": [{"name": "超限", "input": "20000", "expected": "复核"}],
+                },
+                "observe": {
+                    "status": "passed",
+                    "passed": ["提交退款申请"],
+                    "failed": [],
+                    "notes": ["模型声称通过，但本机应重算"],
+                },
+            }
+            content = json.dumps(
+                {"action": "finish", "result": results.get(task, {"notes": []}), "reason": "合成端点完成"},
+                ensure_ascii=False,
+            )
         return self._json(
             200,
             {
@@ -88,6 +123,8 @@ class FlowDraftServerTest(unittest.TestCase):
         ModelStub.probes = 0
         ModelStub.delay = 0.0
         ModelStub.fail = False
+        ModelStub.hold = None
+        ModelStub.entered = None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -146,6 +183,10 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertIsNotNone(match)
         return headers["Location"], match.group(1)
 
+    def flow_pass_text(self, flow_id):
+        flow = server.STORE.get_flow(flow_id)
+        return "\n".join(f"PASS {name}" for name in flow["result"]["order"])
+
     def test_dashboard_new_and_health(self):
         status, _, text = self.request("GET", "/")
         self.assertEqual(status, 200)
@@ -190,6 +231,14 @@ class FlowDraftServerTest(unittest.TestCase):
         flow = server.STORE.get_flow(flow_id)
         self.assertEqual(flow["result"]["revision"], 1)
         self.assertEqual(flow["result"]["version"], 1)
+        status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertEqual(len(server.STORE.list_versions(flow_id)), 1)
+        self.request(
+            "POST",
+            f"/flow/{flow_id}/act",
+            {"action": "observe", "output": self.flow_pass_text(flow_id)},
+        )
         self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(len(server.STORE.list_versions(flow_id)), 2)
 
@@ -199,7 +248,7 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(status, 303)
         runs = server.STORE.list_runs(flow_id)
         self.assertEqual(runs[0]["provider"], "local")
-        all_pass = "\n".join(f"PASS {name}" for name in server.STORE.get_flow(flow_id)["result"]["order"])
+        all_pass = self.flow_pass_text(flow_id)
         status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
         self.assertEqual(status, 303)
         self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "passed")
@@ -213,11 +262,12 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertIn("模型发送确认", text)
         status, _, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
         self.assertEqual(status, 303)
-        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertGreaterEqual(len(ModelStub.requests), 2)
         self.assertTrue(ModelStub.requests[0]["auth"].startswith("Bearer sk-test"))
         runs = server.STORE.list_runs(flow_id)
         self.assertEqual(runs[0]["provider"], "byok")
         self.assertEqual(runs[0]["model"], "synthetic")
+        self.assertEqual(runs[0]["output"]["_trace"][0]["tool"], "read_checks")
 
     def test_cancel_and_duplicate_confirm(self):
         flow_id = self.create_demo()
@@ -230,22 +280,23 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(ModelStub.requests, [])
         _, pending2 = self.prepare(flow_id)
         self.request("POST", f"/flow/{flow_id}/pending/{pending2}/confirm", {})
+        count = len(ModelStub.requests)
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending2}/confirm", {})
         self.assertEqual(status, 303)
         self.assertIn("不能重复确认", self.follow(headers))
-        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(len(ModelStub.requests), count)
 
-    def test_key_change_invalidates_pending_and_falls_back(self):
+    def test_key_change_invalidates_pending_before_any_request(self):
         flow_id = self.create_demo()
         self.byok_settings()
         _, pending_id = self.prepare(flow_id)
         self.byok_settings(api_key="sk-new-key-0000")
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
         self.assertEqual(status, 303)
-        self.assertIn("Key", self.follow(headers))
+        self.assertIn("配置", self.follow(headers))
         self.assertEqual(ModelStub.requests, [])
-        runs = server.STORE.list_runs(flow_id)
-        self.assertEqual(runs[0]["provider"], "local-fallback")
+        self.assertEqual(server.STORE.list_runs(flow_id), [])
+        self.assertEqual(server.STORE.get_pending(pending_id, flow_id)["status"], "failed")
 
     def test_timeout_falls_back_to_local(self):
         flow_id = self.create_demo()
@@ -282,6 +333,133 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("••••9999", text)
         self.assertNotIn("sk-test-secret-9999", text)
+
+    def test_confirmation_shows_complete_send_and_digests(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        location, _ = self.prepare(flow_id, "judge")
+        status, _, text = self.request("GET", location)
+        self.assertEqual(status, 200)
+        self.assertIn("完整初始发送消息", text)
+        self.assertIn("授权的工具输入", text)
+        self.assertIn("流程摘要", text)
+        self.assertIn("发送摘要", text)
+        self.assertIn("核对订单", text)
+
+    def test_prepare_then_flow_edit_invalidates_before_send(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id)
+        payload = {
+            "title": "客户退款审批",
+            "goal": "预览后修改的目标",
+            "owner": "客服运营",
+            "refund_ceiling": "3000",
+            "nodes": domain.DEFAULT_NODES,
+        }
+        self.request("POST", f"/flow/{flow_id}/edit", payload)
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        self.assertEqual(status, 303)
+        self.assertIn("作废", self.follow(headers))
+        self.assertEqual(ModelStub.requests, [])
+        self.assertEqual(server.STORE.get_pending(pending_id, flow_id)["status"], "failed")
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["goal"], "预览后修改的目标")
+
+    def test_observe_preview_shows_authorized_text(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        location, _ = self.prepare(flow_id, "observe", output="PASS 提交退款申请\nTAIL-OBSERVE-TEXT")
+        status, _, text = self.request("GET", location)
+        self.assertEqual(status, 200)
+        self.assertIn("TAIL-OBSERVE-TEXT", text)
+        self.assertEqual(ModelStub.requests, [])
+
+    def test_byok_observe_recomputes_and_ignores_model_claim(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "observe", output="PASS 提交退款申请")
+        self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        flow = server.STORE.get_flow(flow_id)
+        verification = flow["result"]["verification"]
+        self.assertEqual(verification["status"], "partial")
+        self.assertEqual(verification["passed"], ["提交退款申请"])
+        self.assertTrue(verification["missing"])
+        run = server.STORE.list_runs(flow_id)[0]
+        self.assertFalse(run["output"]["authoritative"])
+        self.assertEqual(run["output"]["model_claim"]["status"], "passed")
+
+    def test_byok_observe_full_pass_is_evidence(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "observe", output=self.flow_pass_text(flow_id))
+        self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        verification = server.STORE.get_flow(flow_id)["result"]["verification"]
+        self.assertEqual(verification["status"], "passed")
+        self.assertEqual(verification["missing"], [])
+        self.assertEqual(verification["conflicts"], [])
+
+    def test_concurrent_flow_edit_during_model_call_does_not_write(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id)
+        ModelStub.entered = threading.Event()
+        ModelStub.hold = threading.Event()
+        result = {}
+
+        def worker():
+            result["response"] = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.assertTrue(ModelStub.entered.wait(5), "model stub was not reached")
+        payload = {
+            "title": "客户退款审批",
+            "goal": "调用期间修改的目标",
+            "owner": "客服运营",
+            "refund_ceiling": "3000",
+            "nodes": domain.DEFAULT_NODES,
+        }
+        self.request("POST", f"/flow/{flow_id}/edit", payload)
+        ModelStub.hold.set()
+        thread.join(8)
+        self.assertFalse(thread.is_alive())
+        status, headers, _ = result["response"]
+        self.assertEqual(status, 303)
+        self.assertIn("未写入", self.follow(headers))
+        self.assertEqual(server.STORE.list_runs(flow_id), [])
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["goal"], "调用期间修改的目标")
+
+    def test_failure_during_model_call_does_not_overwrite(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id)
+        ModelStub.entered = threading.Event()
+        ModelStub.hold = threading.Event()
+        ModelStub.fail = True
+        result = {}
+
+        def worker():
+            result["response"] = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.assertTrue(ModelStub.entered.wait(5), "model stub was not reached")
+        payload = {
+            "title": "客户退款审批",
+            "goal": "失败期间修改的目标",
+            "owner": "客服运营",
+            "refund_ceiling": "3000",
+            "nodes": domain.DEFAULT_NODES,
+        }
+        self.request("POST", f"/flow/{flow_id}/edit", payload)
+        ModelStub.hold.set()
+        thread.join(8)
+        self.assertFalse(thread.is_alive())
+        status, headers, _ = result["response"]
+        self.assertEqual(status, 303)
+        self.assertIn("未写入", self.follow(headers))
+        self.assertEqual(server.STORE.list_runs(flow_id), [])
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["goal"], "失败期间修改的目标")
 
 
 if __name__ == "__main__":

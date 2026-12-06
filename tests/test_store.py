@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from app import domain
-from app.store import Store
+from app.store import FlowConflictError, Store
 
 
 def payload(title="客户退款审批"):
@@ -102,6 +102,157 @@ class FlowDraftStoreTest(unittest.TestCase):
         with sqlite3.connect(self.db) as conn:
             conn.execute("UPDATE pending_runs SET expires_at='2000-01-01T00:00:00+00:00' WHERE id=?", (pending2["id"],))
         self.assertEqual(self.store.get_pending(pending2["id"], flow["id"])["status"], "expired")
+
+    def test_pending_binds_flow_and_config_digest(self):
+        result = domain.create(payload())
+        flow = self.store.save_flow(payload(), result)
+        messages = [{"role": "user", "content": "authorized"}]
+        pending = self.store.create_pending(
+            flow["id"],
+            "judge",
+            {},
+            messages,
+            "preview",
+            {"model": "synthetic"},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_version=0,
+            flow_revision=0,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+            config_snapshot=self.store.config_snapshot(),
+            send_digest_value=self.store.canonical_digest(messages),
+        )
+        changed = dict(result)
+        changed["goal"] = "预览后修改"
+        self.store.update_flow(flow["id"], changed)
+        with self.assertRaises(FlowConflictError):
+            self.store.claim_pending(pending["id"], flow["id"], 5)
+        self.assertEqual(self.store.get_pending(pending["id"], flow["id"])["status"], "failed")
+
+    def test_claim_rejects_config_change(self):
+        result = domain.create(payload())
+        flow = self.store.save_flow(payload(), result)
+        pending = self.store.create_pending(
+            flow["id"],
+            "judge",
+            {},
+            [],
+            "preview",
+            {},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+            config_snapshot=self.store.config_snapshot(),
+        )
+        self.store.save_settings({"provider_mode": "local-simulation", "timeout_seconds": "9"})
+        with self.assertRaises(FlowConflictError):
+            self.store.claim_pending(pending["id"], flow["id"], 5)
+        self.assertEqual(self.store.get_pending(pending["id"], flow["id"])["status"], "failed")
+
+    def test_finalize_conflict_does_not_write_run_or_flow(self):
+        result = domain.create(payload())
+        flow = self.store.save_flow(payload(), result)
+        pending = self.store.create_pending(
+            flow["id"],
+            "judge",
+            {},
+            [],
+            "preview",
+            {},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+        )
+        claimed = self.store.claim_pending(pending["id"], flow["id"], 5)
+        changed = dict(result)
+        changed["goal"] = "调用期间修改"
+        self.store.update_flow(flow["id"], changed)
+        record = self.store.finalize_pending(
+            pending["id"],
+            flow["id"],
+            flow_digest_value=claimed["flow_digest"],
+            capability="judge",
+            payload={},
+            output={"verdict": "review"},
+            provider="byok",
+            model="synthetic",
+        )
+        self.assertIsNone(record)
+        self.assertEqual(self.store.list_runs(flow["id"]), [])
+        self.assertEqual(self.store.get_flow(flow["id"])["result"]["goal"], "调用期间修改")
+        self.assertEqual(self.store.get_pending(pending["id"], flow["id"])["status"], "failed")
+
+    def test_fallback_conflict_does_not_overwrite_flow(self):
+        result = domain.create(payload())
+        flow = self.store.save_flow(payload(), result)
+        pending = self.store.create_pending(
+            flow["id"],
+            "judge",
+            {},
+            [],
+            "preview",
+            {},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+        )
+        claimed = self.store.claim_pending(pending["id"], flow["id"], 5)
+        changed = dict(result)
+        changed["goal"] = "失败回退期间修改"
+        self.store.update_flow(flow["id"], changed)
+        wrote = self.store.fail_pending_with_fallback(
+            pending["id"],
+            flow["id"],
+            error="synthetic",
+            flow_digest_value=claimed["flow_digest"],
+            capability="judge",
+            payload={},
+            fallback={"verdict": "review"},
+        )
+        self.assertFalse(wrote)
+        self.assertEqual(self.store.list_runs(flow["id"]), [])
+        self.assertEqual(self.store.get_flow(flow["id"])["result"]["goal"], "失败回退期间修改")
+
+    def test_config_digest_changes_with_key(self):
+        base = {
+            "provider_mode": "byok",
+            "base_url": "http://127.0.0.1:9/v1",
+            "model_name": "synthetic",
+            "timeout_seconds": "5",
+            "max_output_tokens": "600",
+            "daily_run_limit": "5",
+        }
+        self.store.save_settings({**base, "api_key": "sk-one-1234"})
+        first = self.store.config_digest()
+        self.store.save_settings({**base, "api_key": "sk-two-5678"})
+        self.assertNotEqual(first, self.store.config_digest())
+
+    def test_migration_adds_pending_snapshot_columns(self):
+        old = Path(self.tmp.name) / "old.db"
+        with sqlite3.connect(old) as conn:
+            conn.execute(
+                "CREATE TABLE pending_runs (id TEXT PRIMARY KEY, flow_id TEXT, capability TEXT, payload TEXT,"
+                " messages TEXT, preview TEXT, request_json TEXT, provider TEXT, model TEXT, status TEXT,"
+                " error TEXT, created_at TEXT, expires_at TEXT, started_at TEXT, finished_at TEXT)"
+            )
+        migrated = Store(old)
+        with sqlite3.connect(old) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_runs)")}
+        for column in ("flow_version", "flow_revision", "flow_digest", "config_digest", "send_digest", "flow_snapshot"):
+            self.assertIn(column, columns)
+        self.assertIsNotNone(migrated)
 
     def test_legacy_records_migrate_to_flows(self):
         legacy = Store(Path(self.tmp.name) / "legacy.db")

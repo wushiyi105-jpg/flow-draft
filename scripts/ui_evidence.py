@@ -10,9 +10,11 @@ import hashlib
 import http.client
 import json
 import re
+import struct
 import sys
 import tempfile
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -22,6 +24,49 @@ from playwright.sync_api import sync_playwright
 
 from app import server
 from app.store import Store
+
+
+class EvidenceModel(BaseHTTPRequestHandler):
+    """Small synthetic OpenAI-compatible endpoint used only for UI evidence."""
+
+    calls = 0
+
+    def _json(self, code: int, payload: dict) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        type(self).calls += 1
+        initial = len(body.get("messages", [])) == 2
+        if initial:
+            content = {
+                "action": "tool",
+                "tool": "read_validation_output",
+                "arguments": {},
+                "reason": "先读取用户授权的演练文本",
+            }
+        else:
+            content = {
+                "action": "finish",
+                "result": {"notes": ["合成端点只解释候选，不提供证据状态"]},
+                "reason": "文本已经读取，交回本机重算",
+            }
+        self._json(
+            200,
+            {
+                "choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+            },
+        )
+
+    def log_message(self, *args) -> None:
+        return
 
 
 def post(port: int, path: str, data: dict[str, str]) -> tuple[int, dict[str, str], str]:
@@ -45,9 +90,36 @@ def get(port: int, path: str) -> tuple[int, str]:
     return status, text
 
 
-def capture(page, base: str, path: str, filename: str, out: Path, width: int, height: int, manifest: list):
+def png_size(data: bytes) -> tuple[int, int]:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0, 0
+    width, height = struct.unpack(">II", data[16:24])
+    return int(width), int(height)
+
+
+def capture(
+    page,
+    base: str,
+    path: str,
+    filename: str,
+    out: Path,
+    width: int,
+    height: int,
+    manifest: list,
+    *,
+    expand_trace: bool = False,
+):
     page.set_viewport_size({"width": width, "height": height})
     page.goto(base + path, wait_until="networkidle")
+    if expand_trace:
+        page.evaluate(
+            """() => {
+              for (const item of document.querySelectorAll('details')) {
+                const summary = item.querySelector('summary');
+                if (summary && summary.innerText.includes('模型工具轨迹')) item.open = true;
+              }
+            }"""
+        )
     overflow = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 2")
     if overflow:
         offenders = page.evaluate(
@@ -57,16 +129,26 @@ def capture(page, base: str, path: str, filename: str, out: Path, width: int, he
               .map(el => `${el.tagName}.${el.className}`.slice(0, 120))"""
         )
         raise AssertionError(f"horizontal overflow at {width}px: {path}; {offenders}")
+    controls = page.locator("input:not([type=hidden]), textarea, select").count()
+    labelled = page.locator(
+        "label input, label textarea, label select, "
+        "input[aria-label], textarea[aria-label], select[aria-label]"
+    ).count()
+    if controls != labelled:
+        raise AssertionError(f"unlabelled form control at {width}px: {path}; {labelled}/{controls}")
     target = out / filename
     page.screenshot(path=str(target), full_page=True)
     data = target.read_bytes()
+    pixel_width, pixel_height = png_size(data)
     manifest.append(
         {
             "file": filename,
             "path": path,
             "viewport": f"{width}x{height}",
+            "pixels": f"{pixel_width}x{pixel_height}",
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
+            "labelled_controls": f"{labelled}/{controls}",
         }
     )
 
@@ -81,6 +163,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "evidence.db"
         server.STORE = Store(db)
+        model_stub = ThreadingHTTPServer(("127.0.0.1", 0), EvidenceModel)
+        model_thread = threading.Thread(target=model_stub.serve_forever, daemon=True)
+        model_thread.start()
+        model_url = f"http://127.0.0.1:{model_stub.server_address[1]}/v1"
         httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
@@ -89,6 +175,7 @@ def main() -> None:
         flow_id = ""
         version_id = ""
         pending_id = ""
+        observe_pending_id = ""
         try:
             status, headers, _ = post(port, "/demo", {})
             assert status == 303, status
@@ -108,13 +195,13 @@ def main() -> None:
                 "/settings",
                 {
                     "provider_mode": "byok",
-                    "base_url": "http://127.0.0.1:9/v1",
-                    "model_name": "synthetic-model",
+                    "base_url": model_url,
+                    "model_name": "evidence-synthetic",
                     "api_key": "sk-evidence-only-9999",
                     "timeout_seconds": "5",
                     "max_output_tokens": "600",
-                    "daily_run_limit": "5",
-                    "note": "仅用于发送确认截图，不调用端点",
+                    "daily_run_limit": "10",
+                    "note": "仅本地合成端点，不连接真实模型",
                 },
             )
             assert status == 303, status
@@ -122,6 +209,8 @@ def main() -> None:
             assert status == 303, status
             pending_location = headers["Location"]
             pending_id = re.search(r"pending=([a-f0-9]{12})", pending_location).group(1)
+            judge_pending = server.STORE.get_pending(pending_id, flow_id)
+            assert judge_pending and judge_pending["send_digest"]
 
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
@@ -137,19 +226,99 @@ def main() -> None:
                 capture(page, base, pending_location, "08-send-confirmation-1280.png", out, 1280, 900, manifest)
                 capture(page, base, f"/flow/{flow_id}/version/{version_id}", "09-version-1280.png", out, 1280, 900, manifest)
                 capture(page, base, "/help", "10-help-390.png", out, 390, 900, manifest)
+                capture(page, base, pending_location, "11-send-confirmation-390.png", out, 390, 900, manifest)
+                page.goto(base + pending_location, wait_until="networkidle")
+                assert "TAIL-OBSERVE" not in page.locator("body").inner_text()
+                browser.close()
+            (out / "manifest.json").write_text(
+                json.dumps({"files": manifest, "flow_id": flow_id, "version_id": version_id}, ensure_ascii=False, indent=2)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            post(port, f"/flow/{flow_id}/pending/{pending_id}/cancel", {})
+            pending_id = ""
+            observe_text = all_pass + "\nTAIL-OBSERVE-MUST-BE-VISIBLE"
+            status, headers, _ = post(port, f"/flow/{flow_id}/prepare/observe", {"output": observe_text})
+            assert status == 303, status
+            observe_location = headers["Location"]
+            observe_pending_id = re.search(r"pending=([a-f0-9]{12})", observe_location).group(1)
+            status, _, _ = post(port, f"/flow/{flow_id}/pending/{observe_pending_id}/confirm", {})
+            assert status == 303, status
+            assert EvidenceModel.calls == 2, EvidenceModel.calls
+            flow_after = server.STORE.get_flow(flow_id)
+            assert flow_after["result"]["verification"]["status"] == "passed"
+            run = server.STORE.list_runs(flow_id)[0]
+            trace = run["output"].get("_trace", [])
+            assert len(trace) == 2 and trace[0]["tool"] == "read_validation_output"
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                page = browser.new_page(viewport={"width": 1280, "height": 900})
+                manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["files"]
+                capture(
+                    page,
+                    base,
+                    f"/flow/{flow_id}",
+                    "12-observe-trace-1280.png",
+                    out,
+                    1280,
+                    900,
+                    manifest,
+                    expand_trace=True,
+                )
+                capture(
+                    page,
+                    base,
+                    f"/flow/{flow_id}",
+                    "13-observe-trace-390.png",
+                    out,
+                    390,
+                    900,
+                    manifest,
+                    expand_trace=True,
+                )
                 page.goto(base + "/", wait_until="networkidle")
                 assert "退款流程，先演练再发布" in page.locator("body").inner_text()
                 browser.close()
             (out / "manifest.json").write_text(
-                json.dumps({"files": manifest, "flow_id": flow_id, "version_id": version_id}, ensure_ascii=False, indent=2) + "\n",
+                json.dumps(
+                    {
+                        "files": manifest,
+                        "flow_id": flow_id,
+                        "version_id": version_id,
+                        "flow_version": flow_after["result"]["version"],
+                        "flow_digest": server.STORE.flow_digest(flow_after["result"]),
+                        "judge_send_digest": judge_pending["send_digest"],
+                        "observe_status": flow_after["result"]["verification"]["status"],
+                        "observe_trace_steps": len(trace),
+                        "model_calls": EvidenceModel.calls,
+                        "full_pass_tail": "TAIL-OBSERVE-MUST-BE-VISIBLE",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
                 encoding="utf-8",
             )
-            print(json.dumps({"files": len(manifest), "flow_id": flow_id, "version_id": version_id}, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "files": len(manifest),
+                        "flow_id": flow_id,
+                        "version_id": version_id,
+                        "trace_steps": len(trace),
+                    },
+                    ensure_ascii=False,
+                )
+            )
         finally:
             if flow_id and pending_id:
                 post(port, f"/flow/{flow_id}/pending/{pending_id}/cancel", {})
             httpd.shutdown()
             httpd.server_close()
+            model_stub.shutdown()
+            model_stub.server_close()
 
 
 if __name__ == "__main__":
