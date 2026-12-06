@@ -368,7 +368,6 @@ def main() -> None:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
                 page = browser.new_page(viewport={"width": 1280, "height": 900})
-                manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["files"]
                 capture(
                     page,
                     base,
@@ -394,6 +393,7 @@ def main() -> None:
                 page.goto(base + "/", wait_until="networkidle")
                 assert "退款流程，先演练再发布" in page.locator("body").inner_text()
                 browser.close()
+            assert any(item["file"] == "17b-observe-continuation-tail-390.png" for item in manifest)
             (out / "manifest.json").write_text(
                 json.dumps(
                     {
