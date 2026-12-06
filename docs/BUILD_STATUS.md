@@ -13,7 +13,8 @@
 - 证据：观察状态由本机按授权版本重算，模型只提供 `model_claim`；发布要求完整 `passed`
 - 测试：领域、存储、AI 单步/循环、逐请求确认、篡改摘要、并发/取消/配置变化、合成 HTTP
 - CI：`lint`、`test (3.10)`、`test (3.12)`、`wheel`、`ui-evidence`；JUnit、migration、wheel、UI 可下载
-- 同 SHA 证据：待本轮推送后回填
+- 同 SHA 证据：`19ae0a8cd8a2e658854ac2567e4945b5122f8b5f` / run `47661298362`，5 job success；3.10/3.12 各 69 测试 0 失败；UI 19 项
+- 关键 artifact：`junit-3.10` `15991904780`、`junit-3.12` `15991834946`、`flow-draft-wheel` `15992501955`、`ui-evidence` `15992029150`
 - 说明：0.4.0 只覆盖退款审批流程切片；真实系统、真实模型、真机与完整 WCAG 未验证
 
 ## 未覆盖
