@@ -5,6 +5,7 @@ import hashlib
 import html
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -22,7 +23,13 @@ def esc(value: Any) -> str:
 def fmt_time(value: str | None) -> str:
     if not value:
         return "—"
-    return str(value).replace("T", " ")[:16]
+    try:
+        moment = datetime.fromisoformat(str(value))
+        if moment.tzinfo:
+            moment = moment.astimezone(timezone(timedelta(hours=8)))
+        return moment.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(value).replace("T", " ")[:16]
 
 
 def status_pill(status: str) -> str:
@@ -93,7 +100,7 @@ details{{margin-top:12px}} summary{{cursor:pointer;font-weight:650;color:var(--b
 .empty{{text-align:center;padding:36px 18px;color:var(--muted)}} .mono{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}}
 .kv{{display:grid;grid-template-columns:140px 1fr;gap:7px 12px}} .kv dt{{color:var(--muted)}} .kv dd{{margin:0}}
 @media(max-width:900px){{.grid-4{{grid-template-columns:repeat(2,1fr)}} .grid-3{{grid-template-columns:1fr}} .grid-2{{grid-template-columns:1fr}}}}
-@media(max-width:560px){{.topbar{{padding:10px 14px;gap:10px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table,tbody,tr,td,th{{display:block;width:100%;white-space:normal}} thead{{display:none}} tr{{border:1px solid var(--line);border-radius:10px;margin:8px 0;padding:6px 8px}} td,th{{border:0;padding:4px 2px}} .card{{padding:15px}} form.row{{display:block}} form.row input:not([type=checkbox]){{max-width:100%!important;width:100%;margin:6px 0}} form.row button{{margin-top:6px}}}}
+@media(max-width:560px){{.topbar{{display:grid;grid-template-columns:1fr auto;align-items:center;padding:10px 14px;gap:8px}} .brand{{grid-column:1;grid-row:1}} .mode{{grid-column:2;grid-row:1}} nav{{grid-column:1/-1;grid-row:2;width:100%;justify-content:space-between;gap:0}} nav a{{padding:6px 5px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table,tbody,tr,td,th{{display:block;width:100%;white-space:normal}} thead{{display:none}} tr{{border:1px solid var(--line);border-radius:10px;margin:8px 0;padding:6px 8px}} td,th{{border:0;padding:4px 2px}} .card{{padding:15px}} form.row{{display:block}} form.row input:not([type=checkbox]){{max-width:100%!important;width:100%;margin:6px 0}} form.row button{{margin-top:6px}}}}
 </style></head><body>{nav(active, settings)}<main class="wrap">{body}</main></body></html>'''
 
 
@@ -303,7 +310,7 @@ def page_flow(
 <div class="grid grid-4"><div class="stat"><b>{result["metrics"]["nodes"]}</b><span>节点</span></div>
 <div class="stat"><b>{result["metrics"]["critical_path_minutes"]}</b><span>关键路径分钟</span></div>
 <div class="stat"><b>{result["metrics"]["approval_count"]}</b><span>审批节点</span></div>
-<div class="stat"><b>{esc(result["decision"])}</b><span>发布判断</span></div></div>
+<div class="stat"><b>{esc({"ready": "可发布", "review": "待复核", "blocked": "阻断"}.get(result["decision"], result["decision"]))}</b><span>发布判断</span></div></div>
 {pending_block(flow, pending)}
 <div class="card"><div class="row spread"><h2>流程结构</h2><span class="muted small">版本 v{esc(result["version"])} · 修订 {esc(result.get("revision", 0))} · 负责人 {esc(result["owner"])}</span></div>
 <p>{path_block(result)}</p>{nodes_table(result)}</div>
