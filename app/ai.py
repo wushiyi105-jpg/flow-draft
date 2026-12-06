@@ -111,13 +111,28 @@ def messages_for(
     ]
 
 
-def preview_text(result: dict[str, Any], capability: str, settings: dict[str, Any]) -> str:
+def preview_text(
+    result: dict[str, Any],
+    capability: str,
+    settings: dict[str, Any],
+    *,
+    step: int = 1,
+    max_steps: int = MAX_MODEL_STEPS,
+) -> str:
     label = next(item["label"] for item in domain.CAPABILITIES if item["key"] == capability)
     return (
-        f"将把流程《{result['title']}》的授权快照和只读工具目录发送给 "
-        f"{settings.get('model_name') or '模型'}，执行「{label}」能力，最多 {MAX_MODEL_STEPS} 步。"
-        "完整初始消息、授权输入和 SHA-256 摘要见下方；确认前不会联网。"
+        f"这是第 {step}/{max_steps} 次模型请求：将把流程《{result['title']}》的已确认快照和完整消息发送给 "
+        f"{settings.get('model_name') or '模型'}，执行「{label}」能力。"
+        "每次后续请求都会单独生成确认页；确认前不会联网。"
     )
+
+
+def continuation_preview(step: int, max_steps: int, tool: str) -> str:
+    return (
+        f"这是第 {step}/{max_steps} 次模型请求：上一步 {tool or '工具'} 的完整返回已加入消息，"
+        "请核对下方完整消息后再确认发送。"
+    )
+
 
 
 def send_digest(messages: list[dict[str, str]]) -> str:
@@ -276,7 +291,7 @@ def execute_tool(name: str, result: dict[str, Any], payload: dict[str, Any] | No
         return {
             "characters": len(text),
             "digest": domain.digest(text) if text else "",
-            "text": text[:12000],
+            "text": text,
         }
     raise ModelPlanError(f"未登记的模型工具：{name}")
 
@@ -308,6 +323,94 @@ def parse_step(content: str) -> dict[str, Any]:
     raise ModelPlanError("模型步骤必须是 action=tool 或 action=finish")
 
 
+def run_model_step(
+    result: dict[str, Any],
+    capability: str,
+    payload: dict[str, Any] | None,
+    *,
+    messages: list[dict[str, str]],
+    step: int,
+    max_steps: int,
+    trace: list[dict[str, Any]],
+    complete: Callable[..., ModelResult],
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Run exactly one model request.
+
+    The caller persists the returned ``messages`` for a tool step and must obtain
+    a new human confirmation before sending that exact list. No hidden loop exists
+    at the network boundary.
+    """
+    if capability not in INSTRUCTIONS:
+        raise ValueError("未知能力")
+    response = complete(messages=messages, max_tokens=max_tokens)
+    parsed = parse_step(response.content)
+    record: dict[str, Any] = {
+        "step": step,
+        "max_steps": max_steps,
+        "input_digest": domain.digest(messages),
+        "decision": parsed["action"],
+        "reason": parsed["reason"],
+        "termination": "",
+    }
+    if parsed["action"] == "tool":
+        tool = parsed["tool"]
+        observation = execute_tool(tool, result, payload)
+        record.update(
+            {
+                "tool": tool,
+                "arguments": parsed["arguments"],
+                "observation_digest": domain.digest(observation),
+                "observation": _observation_preview(observation),
+                "termination": "continue",
+            }
+        )
+        next_messages = messages + [
+            {"role": "assistant", "content": response.content},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "step": step,
+                        "max_steps": max_steps,
+                        "observation": observation,
+                        "next": "根据真实观察选择下一个登记工具，或 finish",
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ]
+        return {
+            "action": "tool",
+            "record": record,
+            "trace": trace + [record],
+            "messages": next_messages,
+            "response": response,
+        }
+
+    next_trace = trace + [record]
+    tool_steps = [item for item in trace if item.get("tool")]
+    if not tool_steps:
+        record["termination"] = "finish_without_observation"
+        error = ModelPlanError("模型在读取登记工具前就结束")
+        error.trace = next_trace
+        raise error
+    if capability == "observe" and not any(item.get("tool") == "read_validation_output" for item in trace):
+        record["termination"] = "finish_without_validation_observation"
+        error = ModelPlanError("模型在读取演练文本前就结束")
+        error.trace = next_trace
+        raise error
+    output = parse_payload(parsed["result"], capability, result)
+    record["termination"] = "finish"
+    return {
+        "action": "finish",
+        "record": record,
+        "trace": next_trace,
+        "output": output,
+        "response": response,
+    }
+
+
 def run_model_loop(
     result: dict[str, Any],
     capability: str,
@@ -317,7 +420,12 @@ def run_model_loop(
     max_tokens: int,
     max_steps: int = MAX_MODEL_STEPS,
 ) -> dict[str, Any]:
-    """Bounded model/tool loop.  Observations come from code, never from model prose."""
+    """In-process bounded loop used by tests and embedding callers.
+
+    The HTTP workbench uses :func:`run_model_step` and persists a separate pending
+    confirmation between steps; this helper keeps the same bounded semantics for
+    direct API users.
+    """
     if capability not in INSTRUCTIONS:
         raise ValueError("未知能力")
     messages = messages_for(result, capability, payload, max_steps=max_steps)
@@ -326,60 +434,26 @@ def run_model_loop(
     output_tokens = 0
     latency_ms = 0
     for step in range(1, max_steps + 1):
-        response = complete(messages=messages, max_tokens=max_tokens)
+        outcome = run_model_step(
+            result,
+            capability,
+            payload,
+            messages=messages,
+            step=step,
+            max_steps=max_steps,
+            trace=trace,
+            complete=complete,
+            max_tokens=max_tokens,
+        )
+        response = outcome["response"]
         input_tokens += response.input_tokens
         output_tokens += response.output_tokens
         latency_ms += response.latency_ms
-        parsed = parse_step(response.content)
-        record: dict[str, Any] = {
-            "step": step,
-            "max_steps": max_steps,
-            "input_digest": domain.digest(messages),
-            "decision": parsed["action"],
-            "reason": parsed["reason"],
-            "termination": "",
-        }
-        if parsed["action"] == "tool":
-            tool = parsed["tool"]
-            observation = execute_tool(tool, result, payload)
-            record.update(
-                {
-                    "tool": tool,
-                    "arguments": parsed["arguments"],
-                    "observation_digest": domain.digest(observation),
-                    "observation": _observation_preview(observation),
-                    "termination": "continue",
-                }
-            )
-            trace.append(record)
-            messages = messages + [
-                {"role": "assistant", "content": response.content},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "step": step,
-                            "max_steps": max_steps,
-                            "observation": observation,
-                            "next": "根据真实观察选择下一个登记工具，或 finish",
-                        },
-                        ensure_ascii=False,
-                    ),
-                },
-            ]
+        trace = outcome["trace"]
+        if outcome["action"] == "tool":
+            messages = outcome["messages"]
             continue
-        tool_steps = [item for item in trace if item.get("tool")]
-        if not tool_steps:
-            record["termination"] = "finish_without_observation"
-            trace.append(record)
-            raise ModelPlanError("模型在读取登记工具前就结束")
-        if capability == "observe" and not any(item.get("tool") == "read_validation_output" for item in trace):
-            record["termination"] = "finish_without_validation_observation"
-            trace.append(record)
-            raise ModelPlanError("模型在读取演练文本前就结束")
-        output = parse_payload(parsed["result"], capability, result)
-        record["termination"] = "finish"
-        trace.append(record)
+        output = outcome["output"]
         output["_trace"] = trace
         output["_usage"] = {
             "input_tokens": input_tokens,

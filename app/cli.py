@@ -2,7 +2,7 @@ import argparse
 import json
 
 from . import domain
-from .store import Store
+from .adapters.sqlite_store import Store
 
 
 def main(argv=None):

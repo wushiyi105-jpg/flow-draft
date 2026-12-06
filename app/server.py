@@ -10,10 +10,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
-from . import ai, domain, model
-from .store import Store
+from . import ai, domain, model, ports
+from .adapters.sqlite_store import Store
 
-STORE: Store | None = None
+STORE: ports.WorkbenchStore | None = None
 
 
 def esc(value: Any) -> str:
@@ -279,17 +279,23 @@ def pending_block(flow: dict[str, Any], pending: dict[str, Any] | None) -> str:
         return f'<div class="card"><h2>发送确认</h2><p>状态：{esc(status)}</p><p class="muted">{esc(pending["error"] or "")}</p></div>'
     messages = json.dumps(pending.get("messages", []), ensure_ascii=False, indent=2)
     payload = json.dumps(pending.get("payload", {}), ensure_ascii=False, indent=2)
+    loop = pending.get("request", {}).get("loop") or {}
+    step = int(loop.get("step", pending.get("attempt_no", 1)))
+    max_steps = int(loop.get("max_steps", ai.MAX_MODEL_STEPS))
+    trace = loop.get("trace", []) or []
     return f'''<div class="card" style="border-color:#f7c948;background:#fffcf2"><div class="row spread"><h2>模型发送确认</h2><span class="pill risk-medium">待确认 · {esc(pending["model"])}</span></div>
 <p>{esc(pending["preview"])}</p>
-<p class="small mono">流程 v{esc(pending["flow_version"])} · 修订 {esc(pending["flow_revision"])}<br>
+<p class="small mono">第 {step}/{max_steps} 次请求 · 流程 v{esc(pending["flow_version"])} · 修订 {esc(pending["flow_revision"])}<br>
 流程摘要 {esc(pending["flow_digest"])}<br>
 配置摘要 {esc(pending["config_digest"])}<br>
 发送摘要 {esc(pending["send_digest"])}</p>
-<p class="muted small">确认后才会发起网络请求；最多 3 步只读工具调用。过期时间 {esc(fmt_time(pending["expires_at"]))}。已发出的上游请求不能强制终止。</p>
-<details open><summary>完整初始发送消息</summary><pre>{esc(messages)}</pre></details>
+<p class="muted small">确认后才会发起本次网络请求；每次后续请求单独确认。过期时间 {esc(fmt_time(pending["expires_at"]))}。已发出的上游请求不能强制终止。</p>
+<details open><summary>完整本次发送消息</summary><pre>{esc(messages)}</pre></details>
 <details><summary>授权的工具输入（不会直接全部放进首条消息）</summary><pre>{esc(payload)}</pre></details>
+<details><summary>已完成工具步骤（{len(trace)}）</summary><pre>{esc(json.dumps(trace, ensure_ascii=False, indent=2))}</pre></details>
 <div class="row"><form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/confirm"><button type="submit">确认发送</button></form>
 <form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/cancel"><button class="secondary" type="submit">取消</button></form></div></div>'''
+
 
 
 def capability_forms(flow: dict[str, Any], settings: dict[str, Any]) -> str:
@@ -302,7 +308,7 @@ def capability_forms(flow: dict[str, Any], settings: dict[str, Any]) -> str:
             extra = '<label>演练输出<textarea name="output" rows="4" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>'
         blocks.append(
             f'''<div class="cap"><h3>{esc(cap["label"])}</h3><p>{esc(cap["hint"])}</p>
-<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览（最多 3 步）" if remote else "本地运行"}</button></form></div>'''
+<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览（逐步确认）" if remote else "本地运行"}</button></form></div>'''
         )
     return f'<div class="grid grid-2">{"".join(blocks)}</div>'
 
@@ -353,7 +359,7 @@ def page_flow(
 <h3>回填演练结果</h3><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
 <label>每行一个结果<textarea name="output" rows="5" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>
 <button class="small" type="submit">保存证据</button></form></div>
-<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式先展示完整初始消息与摘要，确认后才发起最多 3 步只读工具循环。观察证据由本机按授权版本重算，模型说明只作候选。</p>{capability_forms(flow, settings)}</div>
+<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式每次请求都展示完整消息与摘要，逐次确认后才发起一次只读工具请求。观察证据由本机按授权版本重算，模型说明只作候选。</p>{capability_forms(flow, settings)}</div>
 <div class="grid grid-2"><div class="card"><h2>版本历史</h2>{versions_block(flow)}</div><div class="card"><h2>最近运行</h2>{runs_block(flow)}</div></div>
 <div class="card"><details><summary>修订流程内容</summary><form method="post" action="/flow/{esc(flow["id"])}/edit">
 {field("title", "流程名称", result["title"])}{field("goal", "目标", result["goal"])}
@@ -394,7 +400,7 @@ def page_settings(message: str = "", kind: str = "info") -> str:
 <div class="row"><button type="submit">保存设置</button></div></form>
 <form method="post" action="/settings/check"><button class="secondary" type="submit">检查连接（不发起对话）</button></form></div>
 <div class="card"><h2>边界</h2><ul><li>Key 使用 AES-GCM 加密，密文和明文都不进入页面与导出。</li>
-<li>发送确认展示完整初始消息、授权工具输入、流程/配置/发送三个 SHA-256，最多 3 步只读工具。</li>
+<li>发送确认展示完整本次消息、授权工具输入、已完成工具步骤和流程/配置/发送三个 SHA-256；每次后续请求单独确认。</li>
 <li>待确认请求 10 分钟过期；已发出的上游请求不能强制终止。</li>
 <li>模型失败会记录失败并按本地规则生成回退结果，不会静默重试；迟到结果不会覆盖已修订流程。</li></ul></div>'''
     return layout("设置", body, "settings", settings)
@@ -556,12 +562,22 @@ class Handler(BaseHTTPRequestHandler):
                 key = STORE.get_api_key()
                 result = flow["result"]
                 messages = ai.messages_for(result, match.group(2), form)
-                preview = ai.preview_text(result, match.group(2), settings)
+                preview = ai.preview_text(result, match.group(2), settings, step=1)
                 request = ai.request_for(settings, messages)
                 request["base_url"] = settings["base_url"]
                 request["key_fingerprint"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
                 request["capability"] = match.group(2)
                 request["flow_digest"] = STORE.flow_digest(result)
+                request["messages_digest"] = ai.send_digest(messages)
+                request["loop"] = {
+                    "step": 1,
+                    "max_steps": ai.MAX_MODEL_STEPS,
+                    "trace": [],
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "latency_ms": 0,
+                    "origin_id": "",
+                }
                 pending = STORE.create_pending(
                     flow["id"],
                     match.group(2),
@@ -623,6 +639,17 @@ class Handler(BaseHTTPRequestHandler):
         snapshot = pending["flow_snapshot"]
         capability = pending["capability"]
         payload = pending["payload"]
+        messages = pending["messages"]
+        loop = request.get("loop") or {}
+        step = int(loop.get("step", pending.get("attempt_no", 1)))
+        max_steps = int(loop.get("max_steps", request.get("max_steps", ai.MAX_MODEL_STEPS)))
+        trace = list(loop.get("trace") or [])
+        totals = {
+            "input_tokens": int(loop.get("input_tokens", 0)),
+            "output_tokens": int(loop.get("output_tokens", 0)),
+            "latency_ms": int(loop.get("latency_ms", 0)),
+        }
+        origin_id = str(loop.get("origin_id") or pending.get("origin_id") or pending_id)
         try:
             key = STORE.get_api_key()
             fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
@@ -630,6 +657,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("API Key 已在预览后更改，旧发送确认作废")
             if STORE.config_digest() != pending["config_digest"]:
                 raise ValueError("模型配置在预览后更改，旧发送确认作废")
+            sent_digest = ai.send_digest(messages)
+            if not pending["send_digest"] or sent_digest != pending["send_digest"]:
+                raise ValueError("发送内容与预览摘要不一致，已拒绝发送")
+            if request.get("messages_digest") and request["messages_digest"] != sent_digest:
+                raise ValueError("请求摘要与发送内容不一致，已拒绝发送")
 
             def complete(*, messages: list[dict[str, str]], max_tokens: int):
                 return model.complete(
@@ -641,15 +673,88 @@ class Handler(BaseHTTPRequestHandler):
                     timeout=float(request["timeout"]),
                 )
 
-            loop_output = ai.run_model_loop(
+            outcome = ai.run_model_step(
                 snapshot,
                 capability,
                 payload,
+                messages=messages,
+                step=step,
+                max_steps=max_steps,
+                trace=trace,
                 complete=complete,
                 max_tokens=int(request["max_tokens"]),
-                max_steps=int(request.get("max_steps", ai.MAX_MODEL_STEPS)),
             )
-            usage = loop_output.get("_usage", {})
+            response = outcome["response"]
+            totals["input_tokens"] += response.input_tokens
+            totals["output_tokens"] += response.output_tokens
+            totals["latency_ms"] += response.latency_ms
+            trace = outcome["trace"]
+
+            if outcome["action"] == "tool":
+                next_step = step + 1
+                if next_step > max_steps:
+                    raise ai.ModelPlanError("模型超过工具步数上限仍未 finish")
+                next_messages = outcome["messages"]
+                next_digest = ai.send_digest(next_messages)
+                next_request = dict(request)
+                next_request["messages_digest"] = next_digest
+                next_request["loop"] = {
+                    "step": next_step,
+                    "max_steps": max_steps,
+                    "trace": trace,
+                    "input_tokens": totals["input_tokens"],
+                    "output_tokens": totals["output_tokens"],
+                    "latency_ms": totals["latency_ms"],
+                    "origin_id": origin_id,
+                }
+                preview = ai.continuation_preview(
+                    next_step, max_steps, str(outcome["record"].get("tool", ""))
+                )
+                try:
+                    next_pending = STORE.create_continuation(
+                        pending_id,
+                        flow_id,
+                        capability,
+                        payload,
+                        next_messages,
+                        preview,
+                        next_request,
+                        provider="byok",
+                        model=request["model"],
+                        daily_limit=int(settings["daily_run_limit"]),
+                        flow_snapshot=snapshot,
+                        flow_version=pending["flow_version"],
+                        flow_revision=pending["flow_revision"],
+                        flow_digest_value=pending["flow_digest"],
+                        config_digest=pending["config_digest"],
+                        config_snapshot=pending["config_snapshot"],
+                        send_digest_value=next_digest,
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep the completed step visible
+                    STORE.fail_pending(pending_id, str(exc))
+                    return self._send(
+                        *_flash_redirect(
+                            f"/flow/{flow_id}",
+                            f"下一步确认未创建：{exc}；未发送下一条请求",
+                            "error",
+                        )
+                    )
+                return self._send(
+                    *_flash_redirect(
+                        f'/flow/{flow_id}?pending={next_pending["id"]}',
+                        f"第 {step} 步工具返回已加入消息；请核对第 {next_step} 次请求后确认",
+                        "success",
+                    )
+                )
+
+            loop_output = outcome["output"]
+            loop_output["_trace"] = trace
+            loop_output["_usage"] = {
+                **totals,
+                "steps": len(trace),
+                "max_steps": max_steps,
+            }
+            usage = loop_output["_usage"]
             verification = None
             if capability == "observe":
                 actual = domain.observe(snapshot, str(payload.get("output", "")))

@@ -1,6 +1,7 @@
 import http.client
 import json
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urlencode
 
-from app import domain, server
+from app import ai, domain, server
 from app.store import Store
 
 
@@ -183,6 +184,15 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertIsNotNone(match)
         return headers["Location"], match.group(1)
 
+    def confirm(self, flow_id, pending_id):
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        self.assertEqual(status, 303)
+        return headers
+
+    def next_pending_id(self, headers):
+        match = re.search(r"pending=([a-f0-9]{12})", headers.get("Location", ""))
+        return match.group(1) if match else None
+
     def flow_pass_text(self, flow_id):
         flow = server.STORE.get_flow(flow_id)
         return "\n".join(f"PASS {name}" for name in flow["result"]["order"])
@@ -258,16 +268,88 @@ class FlowDraftServerTest(unittest.TestCase):
         self.byok_settings()
         location, pending_id = self.prepare(flow_id)
         self.assertEqual(ModelStub.requests, [])
-        status, _, text = self.request("GET", location)
+        _status, _, text = self.request("GET", location)
         self.assertIn("模型发送确认", text)
-        status, _, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
-        self.assertEqual(status, 303)
-        self.assertGreaterEqual(len(ModelStub.requests), 2)
+        headers = self.confirm(flow_id, pending_id)
+        self.assertEqual(len(ModelStub.requests), 1)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        _status, _, text = self.request("GET", f"/flow/{flow_id}?pending={next_id}")
+        self.assertIn("第 2/3 次请求", text)
+        self.confirm(flow_id, next_id)
+        self.assertEqual(len(ModelStub.requests), 2)
         self.assertTrue(ModelStub.requests[0]["auth"].startswith("Bearer sk-test"))
         runs = server.STORE.list_runs(flow_id)
         self.assertEqual(runs[0]["provider"], "byok")
         self.assertEqual(runs[0]["model"], "synthetic")
         self.assertEqual(runs[0]["output"]["_trace"][0]["tool"], "read_checks")
+
+    def test_continuation_shows_full_tool_output_and_matches_sent_messages(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "judge")
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.assertEqual(len(ModelStub.requests), 1)
+        pending = server.STORE.get_pending(next_id, flow_id)
+        self.assertEqual(pending["attempt_no"], 2)
+        self.assertEqual(len(pending["messages"]), 4)
+        self.assertIn("checks", pending["messages"][-1]["content"])
+        self.assertIn("findings", pending["messages"][-1]["content"])
+        self.assertEqual(pending["send_digest"], ai.send_digest(pending["messages"]))
+        status, _, text = self.request("GET", f"/flow/{flow_id}?pending={next_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("第 2/3 次请求", text)
+        self.assertIn("完整本次发送消息", text)
+        self.assertIn("已完成工具步骤（1）", text)
+        self.confirm(flow_id, next_id)
+        self.assertEqual(len(ModelStub.requests), 2)
+        self.assertEqual(ModelStub.requests[1]["body"]["messages"], pending["messages"])
+        self.assertEqual(len(server.STORE.list_runs(flow_id)), 1)
+
+    def test_send_boundary_rejects_tampered_messages(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "judge")
+        with sqlite3.connect(self.db) as conn:
+            row = conn.execute("SELECT messages FROM pending_runs WHERE id=?", (pending_id,)).fetchone()
+            messages = json.loads(row[0])
+            messages[-1]["content"] = "tampered after preview"
+            conn.execute("UPDATE pending_runs SET messages=? WHERE id=?", (json.dumps(messages), pending_id))
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        self.assertEqual(status, 303)
+        text = self.follow(headers)
+        self.assertIn("摘要", text)
+        self.assertEqual(ModelStub.requests, [])
+        self.assertEqual(server.STORE.get_pending(pending_id, flow_id)["status"], "failed")
+
+    def test_cancel_continuation_prevents_next_request(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "judge")
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.request("POST", f"/flow/{flow_id}/pending/{next_id}/cancel", {})
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{next_id}/confirm", {})
+        self.assertEqual(status, 303)
+        self.assertIn("cancelled", self.follow(headers))
+        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.list_runs(flow_id), [])
+
+    def test_continuation_rejects_config_change_before_next_request(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id, "judge")
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.byok_settings(api_key="sk-new-key-0000")
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{next_id}/confirm", {})
+        self.assertEqual(status, 303)
+        self.assertIn("配置", self.follow(headers))
+        self.assertEqual(len(ModelStub.requests), 1)
 
     def test_cancel_and_duplicate_confirm(self):
         flow_id = self.create_demo()
@@ -311,9 +393,12 @@ class FlowDraftServerTest(unittest.TestCase):
 
     def test_daily_budget_blocks_second_prepare(self):
         flow_id = self.create_demo()
-        self.byok_settings(daily_run_limit="1")
+        self.byok_settings(daily_run_limit="2")
         _, pending_id = self.prepare(flow_id)
-        self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.confirm(flow_id, next_id)
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/prepare/judge", {})
         self.assertEqual(status, 303)
         self.assertIn("预算", self.follow(headers))
@@ -340,8 +425,9 @@ class FlowDraftServerTest(unittest.TestCase):
         location, _ = self.prepare(flow_id, "judge")
         status, _, text = self.request("GET", location)
         self.assertEqual(status, 200)
-        self.assertIn("完整初始发送消息", text)
+        self.assertIn("完整本次发送消息", text)
         self.assertIn("授权的工具输入", text)
+        self.assertIn("第 1/3 次请求", text)
         self.assertIn("流程摘要", text)
         self.assertIn("发送摘要", text)
         self.assertIn("核对订单", text)
@@ -378,7 +464,10 @@ class FlowDraftServerTest(unittest.TestCase):
         flow_id = self.create_demo()
         self.byok_settings()
         _, pending_id = self.prepare(flow_id, "observe", output="PASS 提交退款申请")
-        self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.confirm(flow_id, next_id)
         flow = server.STORE.get_flow(flow_id)
         verification = flow["result"]["verification"]
         self.assertEqual(verification["status"], "partial")
@@ -387,16 +476,45 @@ class FlowDraftServerTest(unittest.TestCase):
         run = server.STORE.list_runs(flow_id)[0]
         self.assertFalse(run["output"]["authoritative"])
         self.assertEqual(run["output"]["model_claim"]["status"], "passed")
+        self.assertEqual(len(run["output"]["_trace"]), 2)
 
     def test_byok_observe_full_pass_is_evidence(self):
         flow_id = self.create_demo()
         self.byok_settings()
         _, pending_id = self.prepare(flow_id, "observe", output=self.flow_pass_text(flow_id))
-        self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        self.confirm(flow_id, next_id)
         verification = server.STORE.get_flow(flow_id)["result"]["verification"]
         self.assertEqual(verification["status"], "passed")
         self.assertEqual(verification["missing"], [])
         self.assertEqual(verification["conflicts"], [])
+
+    def test_concurrent_confirm_only_one_request(self):
+        flow_id = self.create_demo()
+        self.byok_settings()
+        _, pending_id = self.prepare(flow_id)
+        ModelStub.entered = threading.Event()
+        ModelStub.hold = threading.Event()
+        results = []
+
+        def worker():
+            results.append(
+                self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+            )
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        self.assertTrue(ModelStub.entered.wait(5), "model stub was not reached")
+        ModelStub.hold.set()
+        for thread in threads:
+            thread.join(8)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(ModelStub.requests), 1)
+        statuses = sorted(item[0] for item in results)
+        self.assertEqual(statuses, [303, 303])
 
     def test_concurrent_flow_edit_during_model_call_does_not_write(self):
         flow_id = self.create_demo()

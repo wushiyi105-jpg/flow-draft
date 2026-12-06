@@ -250,9 +250,67 @@ class FlowDraftStoreTest(unittest.TestCase):
         migrated = Store(old)
         with sqlite3.connect(old) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_runs)")}
-        for column in ("flow_version", "flow_revision", "flow_digest", "config_digest", "send_digest", "flow_snapshot"):
+            version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+        for column in (
+            "flow_version",
+            "flow_revision",
+            "flow_digest",
+            "config_digest",
+            "send_digest",
+            "flow_snapshot",
+            "attempt_no",
+            "origin_id",
+        ):
             self.assertIn(column, columns)
+        self.assertEqual(version, 3)
         self.assertIsNotNone(migrated)
+
+    def test_create_continuation_links_attempts_atomically(self):
+        result = domain.create(payload())
+        flow = self.store.save_flow(payload(), result)
+        parent = self.store.create_pending(
+            flow["id"],
+            "judge",
+            {"output": "x"},
+            [{"role": "user", "content": "first"}],
+            "first preview",
+            {"messages_digest": self.store.canonical_digest([{"role": "user", "content": "first"}])},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+            config_snapshot=self.store.config_snapshot(),
+            send_digest_value=self.store.canonical_digest([{"role": "user", "content": "first"}]),
+        )
+        self.store.claim_pending(parent["id"], flow["id"], 5)
+        second_messages = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "tool"},
+            {"role": "user", "content": "full observation"},
+        ]
+        child = self.store.create_continuation(
+            parent["id"],
+            flow["id"],
+            "judge",
+            {"output": "x"},
+            second_messages,
+            "second preview",
+            {"messages_digest": self.store.canonical_digest(second_messages)},
+            provider="byok",
+            model="synthetic",
+            daily_limit=5,
+            flow_snapshot=result,
+            flow_digest_value=self.store.flow_digest(result),
+            config_digest=self.store.config_digest(),
+            config_snapshot=self.store.config_snapshot(),
+            send_digest_value=self.store.canonical_digest(second_messages),
+        )
+        self.assertEqual(child["attempt_no"], 2)
+        self.assertEqual(child["origin_id"], parent["origin_id"] or parent["id"])
+        self.assertEqual(self.store.get_pending(parent["id"], flow["id"])["status"], "completed")
+        self.assertEqual(child["messages"], second_messages)
 
     def test_legacy_records_migrate_to_flows(self):
         legacy = Store(Path(self.tmp.name) / "legacy.db")

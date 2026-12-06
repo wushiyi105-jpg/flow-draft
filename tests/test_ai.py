@@ -68,6 +68,34 @@ class FlowDraftAITest(unittest.TestCase):
         self.assertNotIn("PASS 提交退款申请", json.dumps(messages, ensure_ascii=False))
         self.assertTrue(json.loads(messages[1]["content"])["observed_output_available"])
 
+    def test_run_model_step_exposes_full_tool_observation(self):
+        text = "PASS 提交退款申请\nTAIL-STEP-OBSERVATION"
+        messages = ai.messages_for(self.result, "observe", {"output": text})
+        calls = []
+
+        def complete(*, messages, max_tokens):
+            calls.append(messages)
+            return model_result(
+                '{"action":"tool","tool":"read_validation_output","arguments":{},"reason":"读取完整演练文本"}'
+            )
+
+        outcome = ai.run_model_step(
+            self.result,
+            "observe",
+            {"output": text},
+            messages=messages,
+            step=1,
+            max_steps=3,
+            trace=[],
+            complete=complete,
+            max_tokens=200,
+        )
+        self.assertEqual(outcome["action"], "tool")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(outcome["messages"]), 4)
+        self.assertIn("TAIL-STEP-OBSERVATION", outcome["messages"][-1]["content"])
+        self.assertEqual(outcome["messages"][-1]["role"], "user")
+
     def test_model_loop_reads_observation_before_finish(self):
         def complete(*, messages, max_tokens):
             if len(messages) == 2:
@@ -132,7 +160,7 @@ class FlowDraftAITest(unittest.TestCase):
         text = ai.preview_text(self.result, "judge", {"model_name": "synthetic"})
         self.assertIn("确认前不会联网", text)
         self.assertIn("synthetic", text)
-        self.assertIn("3 步", text)
+        self.assertIn("第 1/3 次请求", text)
 
 
 if __name__ == "__main__":

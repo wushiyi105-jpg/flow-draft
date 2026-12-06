@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from playwright.sync_api import sync_playwright
 
 from app import server
-from app.store import Store
+from app.adapters.sqlite_store import Store
 
 
 class EvidenceModel(BaseHTTPRequestHandler):
@@ -88,6 +88,73 @@ def get(port: int, path: str) -> tuple[int, str]:
     status = response.status
     conn.close()
     return status, text
+
+
+def pending_from(headers: dict[str, str]) -> str:
+    match = re.search(r"pending=([a-f0-9]{12})", headers.get("Location", ""))
+    if not match:
+        raise AssertionError(f"no pending id in redirect: {headers.get('Location')}")
+    return match.group(1)
+
+
+def mobile_main_flow(page, base: str, out: Path, manifest: list[dict]) -> tuple[str, dict]:
+    """Exercise create -> simulate -> observe -> publish -> export at 390px."""
+    page.set_viewport_size({"width": 390, "height": 900})
+    page.goto(base + "/new", wait_until="networkidle")
+    capture(page, base, "/new", "14-mobile-new-390.png", out, 390, 900, manifest)
+    page.fill('input[name="title"]', "移动端退款流程")
+    page.fill('input[name="goal"]', "390 宽从新建到导出")
+    page.get_by_role("button", name="创建草稿").click()
+    page.wait_for_load_state("networkidle")
+    match = re.search(r"/flow/([a-f0-9]{12})", page.url)
+    if not match:
+        raise AssertionError(f"mobile flow did not open: {page.url}")
+    flow_id = match.group(1)
+    flow = server.STORE.get_flow(flow_id)
+    if not flow:
+        raise AssertionError("mobile flow missing from store")
+    all_pass = "\n".join(f"PASS {name}" for name in flow["result"]["order"])
+    page.get_by_role("button", name="生成演练顺序").click()
+    page.wait_for_load_state("networkidle")
+    page.locator('form[action$="/act"] textarea[name="output"]').fill(all_pass)
+    page.get_by_role("button", name="保存证据").click()
+    page.wait_for_load_state("networkidle")
+    if "passed" not in page.locator("body").inner_text():
+        raise AssertionError("mobile observe did not reach passed")
+    capture(page, base, f"/flow/{flow_id}", "15-mobile-observe-390.png", out, 390, 900, manifest)
+    page.locator('input[name="note"]').fill("390 宽移动端证据")
+    page.locator('input[name="confirm"]').check()
+    page.get_by_role("button", name="发布").click()
+    page.wait_for_load_state("networkidle")
+    body = page.locator("body").inner_text()
+    if "已发布" not in body:
+        raise AssertionError("mobile publish did not complete")
+    capture(page, base, f"/flow/{flow_id}", "16-mobile-published-390.png", out, 390, 900, manifest)
+    with page.expect_download() as download_info:
+        page.get_by_role("link", name="导出 JSON").click()
+    target = out / "mobile-flow-export.json"
+    download_info.value.save_as(str(target))
+    data = target.read_bytes()
+    exported = json.loads(data)
+    if "sk-" in data.decode("utf-8", errors="ignore"):
+        raise AssertionError("export leaked a key-like string")
+    manifest.append(
+        {
+            "file": target.name,
+            "path": f"/flow/{flow_id}/export",
+            "viewport": "390x900",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "flow_version": exported["flow"]["result"]["version"],
+            "mobile_flow": True,
+        }
+    )
+    return flow_id, {
+        "mobile_flow_export": target.name,
+        "mobile_flow_export_sha256": hashlib.sha256(data).hexdigest(),
+        "mobile_flow_version": exported["flow"]["result"]["version"],
+        "mobile_flow_status": exported["flow"]["result"]["status"],
+    }
 
 
 def png_size(data: bytes) -> tuple[int, int]:
@@ -176,6 +243,8 @@ def main() -> None:
         version_id = ""
         pending_id = ""
         observe_pending_id = ""
+        mobile_flow_id = ""
+        mobile_meta: dict = {}
         try:
             status, headers, _ = post(port, "/demo", {})
             assert status == 303, status
@@ -227,6 +296,7 @@ def main() -> None:
                 capture(page, base, f"/flow/{flow_id}/version/{version_id}", "09-version-1280.png", out, 1280, 900, manifest)
                 capture(page, base, "/help", "10-help-390.png", out, 390, 900, manifest)
                 capture(page, base, pending_location, "11-send-confirmation-390.png", out, 390, 900, manifest)
+                mobile_flow_id, mobile_meta = mobile_main_flow(page, base, out, manifest)
                 page.goto(base + pending_location, wait_until="networkidle")
                 assert "TAIL-OBSERVE" not in page.locator("body").inner_text()
                 browser.close()
@@ -241,9 +311,33 @@ def main() -> None:
             observe_text = all_pass + "\nTAIL-OBSERVE-MUST-BE-VISIBLE"
             status, headers, _ = post(port, f"/flow/{flow_id}/prepare/observe", {"output": observe_text})
             assert status == 303, status
-            observe_location = headers["Location"]
-            observe_pending_id = re.search(r"pending=([a-f0-9]{12})", observe_location).group(1)
-            status, _, _ = post(port, f"/flow/{flow_id}/pending/{observe_pending_id}/confirm", {})
+            observe_pending_id = pending_from(headers)
+            status, headers, _ = post(port, f"/flow/{flow_id}/pending/{observe_pending_id}/confirm", {})
+            assert status == 303, status
+            continuation_id = pending_from(headers)
+            continuation_location = f"/flow/{flow_id}?pending={continuation_id}"
+            assert EvidenceModel.calls == 1, EvidenceModel.calls
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch()
+                page = browser.new_page(viewport={"width": 390, "height": 900})
+                page.goto(base + continuation_location, wait_until="networkidle")
+                body = page.locator("body").inner_text()
+                assert "第 2/3 次请求" in body
+                assert "TAIL-OBSERVE-MUST-BE-VISIBLE" in body
+                capture(
+                    page,
+                    base,
+                    continuation_location,
+                    "17-observe-continuation-390.png",
+                    out,
+                    390,
+                    900,
+                    manifest,
+                )
+                browser.close()
+
+            status, _, _ = post(port, f"/flow/{flow_id}/pending/{continuation_id}/confirm", {})
             assert status == 303, status
             assert EvidenceModel.calls == 2, EvidenceModel.calls
             flow_after = server.STORE.get_flow(flow_id)
@@ -292,8 +386,11 @@ def main() -> None:
                         "judge_send_digest": judge_pending["send_digest"],
                         "observe_status": flow_after["result"]["verification"]["status"],
                         "observe_trace_steps": len(trace),
+                        "observe_confirmation_requests": 2,
                         "model_calls": EvidenceModel.calls,
                         "full_pass_tail": "TAIL-OBSERVE-MUST-BE-VISIBLE",
+                        "mobile_flow_id": mobile_flow_id,
+                        **mobile_meta,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -308,6 +405,7 @@ def main() -> None:
                         "flow_id": flow_id,
                         "version_id": version_id,
                         "trace_steps": len(trace),
+                        "mobile_flow_id": mobile_flow_id,
                     },
                     ensure_ascii=False,
                 )
