@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 3
+LATEST = 4
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS flows (
@@ -90,6 +90,11 @@ PENDING_ATTEMPT_COLUMNS = (
     ("origin_id", "TEXT NOT NULL DEFAULT ''"),
 )
 
+# The budget ledger is the authorization timestamp itself. It is written in the
+# same transaction that flips a preview to ``running`` and is never cleared when
+# the request later fails, completes or is recovered.
+PENDING_BUDGET_COLUMNS = (("attempted_at", "TEXT"),)
+
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -124,6 +129,20 @@ def migrate(conn: sqlite3.Connection) -> int:
         for column, definition in PENDING_ATTEMPT_COLUMNS:
             _ensure_column(conn, "pending_runs", column, definition)
         _record(conn, 3)
+
+    if 4 not in applied:
+        for column, definition in PENDING_BUDGET_COLUMNS:
+            _ensure_column(conn, "pending_runs", column, definition)
+        # Existing rows are only counted when they actually reached the send
+        # gate. ``started_at`` is the historical equivalent of authorization;
+        # failed-before-send and cancelled previews must not consume budget.
+        conn.execute(
+            "UPDATE pending_runs SET attempted_at=started_at"
+            " WHERE provider='byok' AND status IN ('running','failed','completed')"
+            " AND started_at IS NOT NULL AND (attempted_at IS NULL OR attempted_at='')"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_attempted ON pending_runs(attempted_at)")
+        _record(conn, 4)
 
     return LATEST
 

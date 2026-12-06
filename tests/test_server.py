@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -404,6 +405,77 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertIn("预算", self.follow(headers))
         self.assertEqual(len(server.STORE.list_runs(flow_id)), 1)
 
+    def test_cross_day_preview_consumes_budget_on_actual_send_day(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="1")
+        _, pending_id = self.prepare(flow_id)
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+        with sqlite3.connect(server.STORE.path) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET created_at=? WHERE id=?",
+                (f"{yesterday}T23:59:59+00:00", pending_id),
+            )
+        self.assertEqual(server.STORE.remote_attempts_today(), 0)
+        self.confirm(flow_id, pending_id)
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
+        self.assertTrue(server.STORE.get_pending(pending_id, flow_id)["attempted_at"].startswith(today))
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/prepare/judge", {})
+        self.assertEqual(status, 303)
+        self.assertIn("预算", self.follow(headers))
+
+    def test_cancelled_preview_spends_no_budget_and_can_reprepare(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="1")
+        _, pending_id = self.prepare(flow_id)
+        status, _headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/cancel", {})
+        self.assertEqual(status, 303)
+        self.assertEqual(ModelStub.requests, [])
+        self.assertEqual(server.STORE.remote_attempts_today(), 0)
+        _, second_id = self.prepare(flow_id)
+        self.confirm(flow_id, second_id)
+        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
+
+    def test_failed_request_keeps_budget_attempt(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="1")
+        ModelStub.fail = True
+        _, pending_id = self.prepare(flow_id)
+        self.confirm(flow_id, pending_id)
+        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/prepare/judge", {})
+        self.assertEqual(status, 303)
+        self.assertIn("预算", self.follow(headers))
+
+    def test_different_pending_concurrent_confirm_respects_budget(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="1")
+        _, first_id = self.prepare(flow_id)
+        _, second_id = self.prepare(flow_id)
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker(pending_id):
+            barrier.wait()
+            results.append(self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {}))
+
+        threads = [
+            threading.Thread(target=worker, args=(first_id,), daemon=True),
+            threading.Thread(target=worker, args=(second_id,), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
+        bodies = [self.follow(headers) for _, headers, _ in results]
+        self.assertTrue(any("预算" in body for body in bodies))
+
     def test_connection_check_is_probe_only(self):
         self.byok_settings()
         status, headers, _ = self.request("POST", "/settings/check", {})
@@ -513,6 +585,7 @@ class FlowDraftServerTest(unittest.TestCase):
             thread.join(8)
             self.assertFalse(thread.is_alive())
         self.assertEqual(len(ModelStub.requests), 1)
+        self.assertEqual(server.STORE.remote_attempts_today(), 1)
         statuses = sorted(item[0] for item in results)
         self.assertEqual(statuses, [303, 303])
 

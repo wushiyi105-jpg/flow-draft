@@ -2,7 +2,7 @@
 
 Turn a customer-refund approval goal into a dependency-aware, versioned workflow that can be simulated before publishing.
 
-`0.4.0` adds per-request confirmations, explicit ports/adapters, versioned migrations and a mobile main-flow artifact on top of the local workbench. It does not connect to a real refund or payment system, and local rules are never presented as model output.
+`0.4.1` adds an actual-send-day BYOK budget ledger, keyboard focus evidence and migration 4 on top of the local workbench. It does not connect to a real refund or payment system, and local rules are never presented as model output.
 
 ## What it does
 

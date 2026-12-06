@@ -1,7 +1,9 @@
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app import domain
@@ -247,10 +249,33 @@ class FlowDraftStoreTest(unittest.TestCase):
                 " messages TEXT, preview TEXT, request_json TEXT, provider TEXT, model TEXT, status TEXT,"
                 " error TEXT, created_at TEXT, expires_at TEXT, started_at TEXT, finished_at TEXT)"
             )
+            conn.execute(
+                "INSERT INTO pending_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-attempt",
+                    "flow-1",
+                    "judge",
+                    "{}",
+                    "[]",
+                    "preview",
+                    "{}",
+                    "byok",
+                    "synthetic",
+                    "completed",
+                    "",
+                    "2026-12-06T23:59:59+00:00",
+                    "2026-12-07T00:09:59+00:00",
+                    "2026-12-07T00:01:00+00:00",
+                    "2026-12-07T00:01:02+00:00",
+                ),
+            )
         migrated = Store(old)
         with sqlite3.connect(old) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_runs)")}
             version = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+            attempted_at = conn.execute(
+                "SELECT attempted_at FROM pending_runs WHERE id='legacy-attempt'"
+            ).fetchone()[0]
         for column in (
             "flow_version",
             "flow_revision",
@@ -260,10 +285,116 @@ class FlowDraftStoreTest(unittest.TestCase):
             "flow_snapshot",
             "attempt_no",
             "origin_id",
+            "attempted_at",
         ):
             self.assertIn(column, columns)
-        self.assertEqual(version, 3)
+        self.assertEqual(attempted_at, "2026-12-07T00:01:00+00:00")
+        self.assertEqual(version, 4)
         self.assertIsNotNone(migrated)
+
+    def test_budget_uses_actual_claim_day_not_preview_created_at(self):
+        flow = self.store.save_flow(payload(), domain.create(payload()))
+        pending = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=5
+        )
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET created_at=? WHERE id=?",
+                (f"{yesterday}T23:59:59+00:00", pending["id"]),
+            )
+        self.assertEqual(self.store.remote_attempts_today(), 0)
+        claimed = self.store.claim_pending(pending["id"], flow["id"], 5)
+        self.assertTrue(claimed["attempted_at"])
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+
+    def test_cancelled_preview_does_not_consume_budget(self):
+        flow = self.store.save_flow(payload(), domain.create(payload()))
+        pending = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=1
+        )
+        self.assertTrue(self.store.cancel_pending(pending["id"], flow["id"]))
+        self.assertEqual(self.store.remote_attempts_today(), 0)
+        self.assertIsNone(self.store.get_pending(pending["id"], flow["id"])["attempted_at"])
+
+    def test_budget_survives_failure_completion_and_recovery(self):
+        flow = self.store.save_flow(payload(), domain.create(payload()))
+        pending = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=5
+        )
+        self.store.claim_pending(pending["id"], flow["id"], 5)
+        self.store.fail_pending(pending["id"], "synthetic failure")
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+
+        second = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=5
+        )
+        self.store.claim_pending(second["id"], flow["id"], 5)
+        self.store.complete_pending(second["id"])
+        self.assertEqual(self.store.remote_attempts_today(), 2)
+
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE pending_runs SET status='running', started_at='2000-01-01T00:00:00+00:00' WHERE id=?",
+                (second["id"],),
+            )
+        self.assertEqual(self.store.get_pending(second["id"], flow["id"])["status"], "failed")
+        self.assertEqual(self.store.remote_attempts_today(), 2)
+
+    def test_same_pending_concurrent_claim_counts_one_attempt(self):
+        flow = self.store.save_flow(payload(), domain.create(payload()))
+        pending = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=5
+        )
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+
+        def worker() -> None:
+            barrier.wait()
+            try:
+                self.store.claim_pending(pending["id"], flow["id"], 5)
+                results.append("ok")
+            except ValueError as exc:
+                results.append(str(exc))
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results.count("ok"), 1)
+        self.assertEqual(self.store.remote_attempts_today(), 1)
+
+    def test_different_pending_concurrent_claim_respects_one_budget(self):
+        flow = self.store.save_flow(payload(), domain.create(payload()))
+        first = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=1
+        )
+        second = self.store.create_pending(
+            flow["id"], "judge", {}, [], "preview", {}, provider="byok", model="synthetic", daily_limit=1
+        )
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+
+        def worker(pending_id: str) -> None:
+            barrier.wait()
+            try:
+                self.store.claim_pending(pending_id, flow["id"], 1)
+                results.append("ok")
+            except ValueError as exc:
+                results.append(str(exc))
+
+        threads = [
+            threading.Thread(target=worker, args=(first["id"],), daemon=True),
+            threading.Thread(target=worker, args=(second["id"],), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results.count("ok"), 1)
+        self.assertTrue(any("预算" in result for result in results if result != "ok"))
+        self.assertEqual(self.store.remote_attempts_today(), 1)
 
     def test_create_continuation_links_attempts_atomically(self):
         result = domain.create(payload())

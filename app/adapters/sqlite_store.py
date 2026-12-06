@@ -385,7 +385,7 @@ class Store:
         today = datetime.now(timezone.utc).date().isoformat()
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM pending_runs WHERE provider='byok'"
-            " AND status IN ('running','failed','completed') AND substr(created_at,1,10)=?",
+            " AND attempted_at IS NOT NULL AND substr(attempted_at,1,10)=?",
             (today,),
         ).fetchone()
         return int(row["n"])
@@ -680,8 +680,9 @@ class Store:
             if request_digest and request_digest != sent_digest:
                 reject("请求摘要与发送内容不一致，发送确认作废")
             conn.execute(
-                "UPDATE pending_runs SET status='running', started_at=? WHERE id=? AND status='pending'",
-                (now, run_id),
+                "UPDATE pending_runs SET status='running', started_at=?, attempted_at=?"
+                " WHERE id=? AND status='pending'",
+                (now, now, run_id),
             )
         claimed = self.get_pending(run_id, flow_id)
         if not claimed or claimed["status"] != "running":
@@ -915,6 +916,7 @@ class Store:
             "expires_at": row["expires_at"],
             "started_at": row["started_at"],
             "finished_at": row["finished_at"],
+            "attempted_at": row["attempted_at"],
             "flow_version": row["flow_version"],
             "flow_revision": row["flow_revision"],
             "flow_digest": row["flow_digest"],

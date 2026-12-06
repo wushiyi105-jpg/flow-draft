@@ -157,6 +157,148 @@ def mobile_main_flow(page, base: str, out: Path, manifest: list[dict]) -> tuple[
     }
 
 
+def focus_info(page) -> dict:
+    return page.evaluate(
+        """() => {
+          const el = document.activeElement;
+          const style = getComputedStyle(el);
+          return {
+            tag: el.tagName,
+            name: el.getAttribute('name') || '',
+            type: el.getAttribute('type') || '',
+            text: (el.innerText || el.value || '').trim().slice(0, 80),
+            focusVisible: el.matches(':focus-visible'),
+            outlineStyle: style.outlineStyle,
+            outlineWidth: style.outlineWidth,
+          };
+        }"""
+    )
+
+
+def tab_to(page, predicate, max_steps: int = 40) -> dict:
+    seen = []
+    for _ in range(max_steps):
+        page.keyboard.press("Tab")
+        info = focus_info(page)
+        seen.append(f"{info['tag']}:{info['name'] or info['text']}")
+        if predicate(info):
+            if not info["focusVisible"]:
+                raise AssertionError(f"focused but :focus-visible is false: {info}")
+            if info["outlineStyle"] == "none" or info["outlineWidth"] == "0px":
+                raise AssertionError(f"focus outline is not visible: {info}")
+            return info
+    raise AssertionError(f"keyboard target not reached; seen={seen}")
+
+
+def capture_focused(page, path: str, filename: str, out: Path, width: int, manifest: list):
+    overflow = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 2")
+    if overflow:
+        raise AssertionError(f"horizontal overflow at {width}px: {path}")
+    target = out / filename
+    page.screenshot(path=str(target), full_page=True)
+    data = target.read_bytes()
+    pixel_width, pixel_height = png_size(data)
+    info = focus_info(page)
+    manifest.append(
+        {
+            "file": filename,
+            "path": path,
+            "viewport": f"{width}x900",
+            "pixels": f"{pixel_width}x{pixel_height}",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "keyboard_focus": info,
+        }
+    )
+
+
+def keyboard_main_flow(page, base: str, out: Path, manifest: list, port: int) -> dict:
+    """Create, publish and export through keyboard navigation only.
+
+    Scope: Chromium keyboard focus and activation. A screen reader and a full
+    WCAG audit are intentionally out of scope for this artifact.
+    """
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(base + "/new", wait_until="networkidle")
+    title = tab_to(page, lambda info: info["name"] == "title")
+    capture_focused(page, "/new", "18-keyboard-new-title-1280.png", out, 1280, manifest)
+    page.keyboard.type("键盘退款流程")
+    tab_to(page, lambda info: info["name"] == "goal")
+    page.keyboard.type("只用键盘创建、发布并导出")
+    tab_to(page, lambda info: info["tag"] == "BUTTON" and "创建草稿" in info["text"])
+    page.keyboard.press("Enter")
+    page.wait_for_load_state("networkidle")
+    match = re.search(r"/flow/([a-f0-9]{12})", page.url)
+    if not match:
+        raise AssertionError(f"keyboard flow did not open: {page.url}")
+    flow_id = match.group(1)
+    flow = server.STORE.get_flow(flow_id)
+    if not flow:
+        raise AssertionError("keyboard flow missing from store")
+
+    result = flow["result"]
+    post(port, f"/flow/{flow_id}/act", {"action": "simulate"})
+    all_pass = "\n".join(f"PASS {name}" for name in result["order"])
+    post(port, f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
+
+    page.goto(base + f"/flow/{flow_id}", wait_until="networkidle")
+    tab_to(page, lambda info: info["name"] == "note")
+    page.keyboard.type("键盘发布证据")
+    tab_to(page, lambda info: info["name"] == "confirm")
+    page.keyboard.press("Space")
+    checked = page.locator('input[name="confirm"]').is_checked()
+    if not checked:
+        raise AssertionError("keyboard did not check publish confirmation")
+    tab_to(page, lambda info: info["tag"] == "BUTTON" and info["text"] == "发布")
+    capture_focused(page, f"/flow/{flow_id}", "19-keyboard-publish-1280.png", out, 1280, manifest)
+    page.keyboard.press("Enter")
+    page.wait_for_load_state("networkidle")
+    body = page.locator("body").inner_text()
+    if "已发布" not in body:
+        raise AssertionError("keyboard publish did not complete")
+
+    page.set_viewport_size({"width": 390, "height": 900})
+    page.goto(base + f"/flow/{flow_id}", wait_until="networkidle")
+    tab_to(page, lambda info: info["tag"] == "A" and "导出 JSON" in info["text"])
+    capture_focused(page, f"/flow/{flow_id}", "20-keyboard-export-390.png", out, 390, manifest)
+    with page.expect_download() as download_info:
+        page.keyboard.press("Enter")
+    target = out / "keyboard-flow-export.json"
+    download_info.value.save_as(str(target))
+    data = target.read_bytes()
+    exported = json.loads(data)
+    if "sk-" in data.decode("utf-8", errors="ignore"):
+        raise AssertionError("keyboard export leaked a key-like string")
+    manifest.append(
+        {
+            "file": target.name,
+            "path": f"/flow/{flow_id}/export",
+            "viewport": "390x900",
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "flow_version": exported["flow"]["result"]["version"],
+            "keyboard_flow": True,
+        }
+    )
+    return {
+        "keyboard_flow_id": flow_id,
+        "keyboard_flow_version": exported["flow"]["result"]["version"],
+        "keyboard_flow_status": exported["flow"]["result"]["status"],
+        "keyboard_export": target.name,
+        "keyboard_export_sha256": hashlib.sha256(data).hexdigest(),
+        "keyboard_title_focus": title,
+        "screen_reader_tested": False,
+    }
+
+
+def keyboard_confirmation_focus(page, base: str, location: str, out: Path, manifest: list) -> dict:
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.goto(base + location, wait_until="networkidle")
+    info = tab_to(page, lambda item: item["tag"] == "BUTTON" and "确认发送" in item["text"])
+    capture_focused(page, location, "21-keyboard-confirm-1280.png", out, 1280, manifest)
+    return info
+
+
 def png_size(data: bytes) -> tuple[int, int]:
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return 0, 0
@@ -297,11 +439,23 @@ def main() -> None:
                 capture(page, base, "/help", "10-help-390.png", out, 390, 900, manifest)
                 capture(page, base, pending_location, "11-send-confirmation-390.png", out, 390, 900, manifest)
                 mobile_flow_id, mobile_meta = mobile_main_flow(page, base, out, manifest)
+                keyboard_meta = keyboard_main_flow(page, base, out, manifest, port)
+                keyboard_confirm = keyboard_confirmation_focus(page, base, pending_location, out, manifest)
                 page.goto(base + pending_location, wait_until="networkidle")
                 assert "TAIL-OBSERVE" not in page.locator("body").inner_text()
                 browser.close()
             (out / "manifest.json").write_text(
-                json.dumps({"files": manifest, "flow_id": flow_id, "version_id": version_id}, ensure_ascii=False, indent=2)
+                json.dumps(
+                    {
+                        "files": manifest,
+                        "flow_id": flow_id,
+                        "version_id": version_id,
+                        **keyboard_meta,
+                        "keyboard_confirmation_focus": keyboard_confirm,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
                 + "\n",
                 encoding="utf-8",
             )
@@ -410,6 +564,8 @@ def main() -> None:
                         "full_pass_tail": "TAIL-OBSERVE-MUST-BE-VISIBLE",
                         "mobile_flow_id": mobile_flow_id,
                         **mobile_meta,
+                        **keyboard_meta,
+                        "keyboard_confirmation_focus": keyboard_confirm,
                     },
                     ensure_ascii=False,
                     indent=2,

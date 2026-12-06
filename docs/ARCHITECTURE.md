@@ -1,6 +1,6 @@
 # 架构与数据流
 
-`0.4.0` 是单进程、SQLite 持久化的本地工作台。领域、用例、端口和适配器已经拆到独立模块：`app/ports.py` 定义协议，`app/adapters/sqlite_store.py` 实现 SQLite 适配器，`app/store.py` 只保留兼容导入。
+`0.4.1` 是单进程、SQLite 持久化的本地工作台。领域、用例、端口和适配器已经拆到独立模块：`app/ports.py` 定义协议，`app/adapters/sqlite_store.py` 实现 SQLite 适配器，`app/store.py` 只保留兼容导入。
 
 ## 分层对照
 
@@ -47,7 +47,7 @@
 
 ## 版本化迁移与可复现
 
-- `app/migrations.py` 维护 `schema_migrations`，当前 `LATEST=3`。
+- `app/migrations.py` 维护 `schema_migrations`，当前 `LATEST=4`；`attempted_at` 是发送授权账本。
 - `0001` 建基础表；`0002` 为旧 `pending_runs` 补流程/配置/发送摘要与快照列；`0003` 补 `attempt_no` / `origin_id`。
 - 旧 `records(kind='workflow_draft')` 继续迁移为 `flows`。
 - 依赖由 `uv.lock` 锁定；CI 使用 `uv sync --locked`。

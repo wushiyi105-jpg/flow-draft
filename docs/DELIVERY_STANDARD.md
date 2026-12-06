@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- |
 | 领域/用例/端口/适配器 | 已实现（独立模块） | `app/domain.py` 纯领域；`app/server.py`/`app/ai.py` 用例；`app/ports.py` 协议；`app/adapters/sqlite_store.py` SQLite 适配器；`app/store.py` 兼容导入 | `docs/ARCHITECTURE.md` 分层表；导入测试与 wheel 安装 | 没有依赖注入容器、独立进程或生产消息队列 |
 | 依赖锁定 | 已实现 | `pyproject.toml` 固定 dev/ui 版本；`uv.lock` 覆盖 12 个包 | `uv lock --check`；CI `uv sync --locked` | 上游仍可能撤回版本；锁文件不等于漏洞扫描 |
-| 数据库迁移 | 已实现（版本化） | `app/migrations.py` 的 `schema_migrations`；`0001` 基础表、`0002` pending 快照列、`0003` attempt/origin 列；旧 `records` 迁移 | `test_store.py` 旧表补列与 `schema_version=3`；同 SHA migration 证据 | 没有回滚脚本、在线双写或生产迁移编排 |
+| 数据库迁移 | 已实现（版本化） | `app/migrations.py` 的 `schema_migrations`；`0001` 基础表、`0002` pending 快照列、`0003` attempt/origin 列、`0004` `attempted_at` 发送授权账本；旧 `records` 迁移 | `test_store.py` 旧表补列与 `schema_version=4`；同 SHA migration 证据 | 没有回滚脚本、在线双写或生产迁移编排 |
 | 同 SHA 可复现构建 | 已实现 | CI `uv build --wheel`，源码树外安装并检查模块/CLI | wheel artifact 与同 SHA run | 只构建 Linux wheel；没有 sdist/多平台矩阵 |
 | 版本与产物导出 | 已实现 | 发布写不可变版本快照；`/flow/<id>/export` 导出流程、版本、运行 JSON | 版本页、导出测试、390 宽移动导出 JSON | 没有真实业务 PDF/CSV 产物；导出不含 pending/Key |
 | 双版本 JUnit | 已实现 | 3.10/3.12 用 `xmlrunner` 生成 JUnit 并上传 | `junit-3.10`、`junit-3.12` artifact | 测试覆盖是切片，不是全产品回归 |
@@ -22,5 +22,5 @@
 
 ## 结论口径
 
-- 可以说：Flow Draft 0.4.0 的退款审批流程切片、版本快照、逐请求确认、独立 ports/adapters、版本化 SQLite 迁移、观察证据重算和 390 宽移动主流程已实现，并以同 SHA 远端 CI 送审。
+- 可以说：Flow Draft 0.4.1 的退款审批流程切片、版本快照、逐请求确认、独立 ports/adapters、版本化 SQLite 迁移、观察证据重算、按实际发送日计算的预算和键盘焦点主流程已实现，并以同 SHA 远端 CI 送审。
 - 不能说：真实退款系统已验证、真实模型质量已验收、整仓商用标准已通过、可访问性已认证。

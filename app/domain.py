@@ -9,7 +9,7 @@ from typing import Any
 TITLE = "Flow Draft"
 TAGLINE = "把退款审批目标拆成可追溯的版本化流程，在发布前做拓扑、风险与演练校验。"
 KIND = "refund_workflow"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "判断流程是否可以进入发布评审"},
     {"key": "explain", "label": "解释", "hint": "解释关键路径、瓶颈和风险来源"},
