@@ -20,15 +20,16 @@
 14. 移动端新建 390
 15. 移动端演练证据 390
 16. 移动端发布 390
-17. BYOK 观察第 2 次请求确认 390（含完整工具返回尾部）
-18. `mobile-flow-export.json`（390 宽发布后的真实导出产物）
+17. BYOK 观察第 2 次请求确认 390（含完整消息）
+18. BYOK 观察第 2 次请求消息尾部 390（滚动到完整工具返回末端）
+19. `mobile-flow-export.json`（390 宽发布后的真实导出产物）
 
 ## 断言
 
 - 截图前检查 `document.documentElement.scrollWidth <= window.innerWidth + 2`，横向溢出即失败。
 - 每个 `input`（隐藏项除外）、`textarea`、`select` 必须有 `label` 或 `aria-label`；manifest 记录 `labelled_controls`。
 - manifest 记录 viewport、PNG 实际像素、字节数、SHA-256，以及流程版本/摘要、发送摘要、观察状态、逐请求确认次数和合成模型调用次数。
-- 流程通过 HTTP 创建、演练、发布；BYOK 观察分两次确认：第 1 次返回工具结果，第 2 次携带完整工具返回并完成；第 2 次确认页必须显示 `TAIL-OBSERVE-MUST-BE-VISIBLE`。
+- 流程通过 HTTP 创建、演练、发布；BYOK 观察分两次确认：第 1 次返回工具结果，第 2 次携带完整工具返回并完成；第 2 次确认页必须显示 `TAIL-OBSERVE-MUST-BE-VISIBLE`，并单独截取滚动到末尾的消息尾部。
 - 390 宽主流程通过 Chromium 表单完成新建、生成演练顺序、保存全 PASS、发布，并下载导出 JSON；导出文件单独记录 SHA-256。
 
 ## 不覆盖

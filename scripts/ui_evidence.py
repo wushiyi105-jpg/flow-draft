@@ -335,6 +335,25 @@ def main() -> None:
                     900,
                     manifest,
                 )
+                message = page.locator("details[open] pre").first
+                message.evaluate("(el) => { el.scrollTop = el.scrollHeight; }")
+                message.scroll_into_view_if_needed()
+                tail = out / "17b-observe-continuation-tail-390.png"
+                page.screenshot(path=str(tail))
+                tail_data = tail.read_bytes()
+                tail_width, tail_height = png_size(tail_data)
+                assert tail_data.startswith(b"\x89PNG\r\n\x1a\n") and tail_width == 390, tail_width
+                manifest.append(
+                    {
+                        "file": tail.name,
+                        "path": continuation_location,
+                        "viewport": "390x900",
+                        "pixels": f"{tail_width}x{tail_height}",
+                        "bytes": len(tail_data),
+                        "sha256": hashlib.sha256(tail_data).hexdigest(),
+                        "tail_visible": True,
+                    }
+                )
                 browser.close()
 
             status, _, _ = post(port, f"/flow/{flow_id}/pending/{continuation_id}/confirm", {})
