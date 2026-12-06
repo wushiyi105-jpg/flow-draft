@@ -2,3 +2,11 @@ __pycache__/
 *.pyc
 .venv/
 data/
+.byok.key
+*.byok.key
+artifacts/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/

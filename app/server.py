@@ -1,137 +1,630 @@
+from __future__ import annotations
+
 import argparse
+import hashlib
 import html
 import json
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
-from . import domain
+from . import ai, domain, model
 from .store import Store
 
-STORE = None
+STORE: Store | None = None
 
 
-def esc(value):
+def esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
-def render_field(field):
-    name = esc(field["name"])
-    label = esc(field["label"])
-    required = " required" if field.get("required") else ""
-    placeholder = esc(field.get("placeholder", ""))
-    if field.get("type") == "textarea":
-        control = f'<textarea name="{name}" rows="5" placeholder="{placeholder}"{required}></textarea>'
-    elif field.get("type") == "select":
-        opts = "".join(f'<option value="{esc(o)}">{esc(o)}</option>' for o in field.get("options", []))
-        control = f'<select name="{name}"{required}>{opts}</select>'
-    else:
-        control = f'<input name="{name}" type="{esc(field.get("type", "text"))}" placeholder="{placeholder}"{required}>'
-    return f'<label>{label}{control}</label>'
+def fmt_time(value: str | None) -> str:
+    if not value:
+        return "—"
+    return str(value).replace("T", " ")[:16]
 
 
-def layout(title, body):
+def status_pill(status: str) -> str:
+    labels = {"draft": "草稿", "published": "已发布", "archived": "已归档"}
+    return f'<span class="pill status-{esc(status)}">{esc(labels.get(status, status))}</span>'
+
+
+def risk_pill(risk: str) -> str:
+    labels = {"low": "低风险", "medium": "中风险", "high": "高风险"}
+    return f'<span class="pill risk-{esc(risk)}">{esc(labels.get(risk, risk))}</span>'
+
+
+def check_pill(status: str) -> str:
+    labels = {"pass": "通过", "warn": "关注", "fail": "阻断"}
+    return f'<span class="pill check-{esc(status)}">{esc(labels.get(status, status))}</span>'
+
+
+def flash_block(message: str, kind: str = "info") -> str:
+    if not message:
+        return ""
+    return f'<div class="flash flash-{esc(kind)}">{esc(message)}</div>'
+
+
+def nav(active: str, settings: dict[str, Any]) -> str:
+    links = [("dashboard", "/", "工作台"), ("new", "/new", "新建流程"), ("settings", "/settings", "设置"), ("help", "/help", "帮助")]
+    items = "".join(
+        f'<a class="{"active" if key == active else ""}" href="{href}">{label}</a>'
+        for key, href, label in links
+    )
+    mode = "BYOK 模型" if settings.get("provider_mode") == "byok" else "本地模拟"
+    return f'''<header class="topbar"><a class="brand" href="/">Flow Draft <small>v{esc(domain.VERSION)}</small></a>
+<nav>{items}</nav><span class="mode">{esc(mode)}</span></header>'''
+
+
+def layout(title: str, body: str, active: str = "", settings: dict[str, Any] | None = None) -> str:
+    settings = settings or (STORE.get_settings() if STORE else {})
     return f'''<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)}</title>
+<title>{esc(title)} · {esc(domain.TITLE)}</title>
 <style>
-body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:980px;margin:32px auto;padding:0 18px;color:#1f2937;background:#f8fafc}}
-h1{{font-size:28px;margin-bottom:4px}} .tag{{color:#64748b;margin-bottom:24px}}
-.card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 4px 14px #0f172a0a}}
-label{{display:block;margin:10px 0;font-weight:600}} input,textarea,select{{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}}
-button{{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:10px 16px;margin:8px 8px 0 0;cursor:pointer}}
-button.secondary{{background:#475569}} a{{color:#2563eb}} pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;overflow:auto}}
-.status{{display:inline-block;padding:2px 8px;border-radius:999px;background:#dbeafe;color:#1d4ed8;font-size:12px}}
-</style></head><body><h1>{esc(domain.TITLE)}</h1><div class="tag">{esc(domain.TAGLINE)}</div>{body}</body></html>'''
+:root{{--ink:#172033;--muted:#667085;--line:#e5e9f0;--bg:#f5f7fb;--card:#fff;--brand:#0f766e;--brand2:#115e59;--soft:#e7f5f3}}
+*{{box-sizing:border-box}} body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif}}
+a{{color:var(--brand);text-decoration:none}} a:hover{{text-decoration:underline}}
+.topbar{{display:flex;align-items:center;gap:22px;padding:13px 28px;background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}}
+.brand{{font-weight:800;font-size:18px;color:var(--ink)}} .brand small{{font-weight:500;color:var(--muted);font-size:12px}}
+nav{{display:flex;gap:4px;flex:1;flex-wrap:wrap}} nav a{{padding:7px 11px;border-radius:8px;color:#475467}} nav a.active,nav a:hover{{background:var(--soft);color:var(--brand2);text-decoration:none}}
+.mode{{font-size:12px;background:#f1f5f9;border:1px solid var(--line);padding:4px 9px;border-radius:999px;color:var(--muted)}}
+.wrap{{max-width:1120px;margin:30px auto;padding:0 20px}} h1{{font-size:30px;line-height:1.25;margin:0 0 8px}} h2{{font-size:20px;margin:0 0 12px}} h3{{font-size:16px;margin:18px 0 8px}}
+.lede{{color:var(--muted);max-width:760px;margin:0 0 22px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;margin:16px 0;box-shadow:0 8px 24px #10182808}}
+.hero{{background:linear-gradient(135deg,#ffffff 0%,#e9f7f4 100%);border:1px solid #cfe9e4}}
+.grid{{display:grid;gap:14px}} .grid-4{{grid-template-columns:repeat(4,1fr)}} .grid-3{{grid-template-columns:repeat(3,1fr)}} .grid-2{{grid-template-columns:repeat(2,1fr)}}
+.stat{{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 16px}} .stat b{{display:block;font-size:26px;line-height:1.1}} .stat span{{font-size:12px;color:var(--muted)}}
+.row{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}} .spread{{justify-content:space-between}} .muted{{color:var(--muted)}} .small{{font-size:12px}}
+.btn,button{{display:inline-block;border:0;border-radius:9px;background:var(--brand);color:#fff;padding:9px 14px;font:inherit;font-weight:650;cursor:pointer}} .btn:hover,button:hover{{background:var(--brand2);text-decoration:none}}
+.btn.secondary,button.secondary{{background:#475467}} .btn.ghost,button.ghost{{background:#fff;color:var(--ink);border:1px solid var(--line)}} .btn.danger,button.danger{{background:#b42318}} .btn.small,button.small{{padding:5px 9px;font-size:12px;border-radius:7px}}
+label{{display:block;margin:12px 0;font-weight:650}} input,textarea,select{{display:block;width:100%;margin-top:6px;padding:10px 11px;border:1px solid #cbd5e1;border-radius:9px;font:inherit;background:#fff;color:var(--ink)}} textarea{{min-height:120px;resize:vertical}} input:focus,textarea:focus,select:focus{{outline:2px solid #99d5cd;border-color:var(--brand)}}
+.pill{{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:650;white-space:nowrap}} .status-draft{{background:#f2f4f7;color:#475467}} .status-published{{background:#dcfae6;color:#067647}} .status-archived{{background:#fee4e2;color:#b42318}}
+.risk-low{{background:#dcfae6;color:#067647}} .risk-medium{{background:#fef0c7;color:#b54708}} .risk-high{{background:#fee4e2;color:#b42318}}
+.check-pass{{background:#dcfae6;color:#067647}} .check-warn{{background:#fef0c7;color:#b54708}} .check-fail{{background:#fee4e2;color:#b42318}}
+.flash{{padding:11px 14px;border-radius:10px;margin:14px 0;border:1px solid #b2ddff;background:#eff8ff;color:#175cd3}} .flash-error{{background:#fef3f2;border-color:#fecdca;color:#b42318}} .flash-success{{background:#ecfdf3;border-color:#abefc6;color:#067647}}
+table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}} th{{font-size:12px;color:var(--muted);font-weight:650}} tr:last-child td{{border-bottom:0}}
+pre{{white-space:pre-wrap;word-break:break-word;background:#101828;color:#e4e7ec;padding:14px;border-radius:11px;overflow:auto;font-size:12px;max-height:420px}}
+.flow-list{{display:grid;gap:10px}} .flow-item{{display:flex;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid var(--line)}} .flow-item:last-child{{border-bottom:0}} .flow-item h3{{margin:0 0 3px;font-size:17px}}
+.path{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}} .path span.node{{background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:5px 8px}} .path span.arrow{{color:#98a2b3}}
+.cap{{border:1px solid var(--line);border-radius:12px;padding:14px;background:#fcfcfd}} .cap h3{{margin:0 0 4px}} .cap p{{margin:0 0 10px;color:var(--muted);font-size:13px}}
+details{{margin-top:12px}} summary{{cursor:pointer;font-weight:650;color:var(--brand)}}
+.empty{{text-align:center;padding:36px 18px;color:var(--muted)}} .mono{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}}
+.kv{{display:grid;grid-template-columns:140px 1fr;gap:7px 12px}} .kv dt{{color:var(--muted)}} .kv dd{{margin:0}}
+@media(max-width:900px){{.grid-4{{grid-template-columns:repeat(2,1fr)}} .grid-3{{grid-template-columns:1fr}} .grid-2{{grid-template-columns:1fr}}}}
+@media(max-width:560px){{.topbar{{padding:10px 14px;gap:10px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table{{display:block;overflow-x:auto;white-space:nowrap}} .card{{padding:15px}}}}
+</style></head><body>{nav(active, settings)}<main class="wrap">{body}</main></body></html>'''
 
 
-def index_page():
-    fields = "".join(render_field(f) for f in domain.FIELDS)
-    records = STORE.list(domain.KIND)
-    items = "".join(
-        f'<li><a href="/record/{esc(r["id"])}">{esc(r["result"].get("summary", r["id"]))}</a> '
-        f'<span class="status">{esc(r["result"].get("status", "saved"))}</span></li>'
-        for r in records
-    ) or "<li>暂无记录</li>"
-    return layout(domain.TITLE, f'''
-<div class="card"><h2>新建</h2><form method="post" action="/create">{fields}<button type="submit">创建并保存</button></form></div>
-<div class="card"><h2>已保存记录</h2><ul>{items}</ul></div>''')
+def page_dashboard(message: str = "", kind: str = "info") -> str:
+    assert STORE
+    stats = STORE.stats()
+    flows = STORE.list_flows()
+    settings = STORE.get_settings()
+    if flows:
+        items = "".join(
+            f'''<div class="flow-item"><div><h3><a href="/flow/{esc(flow["id"])}">{esc(flow["result"]["title"])}</a></h3>
+<div class="row small muted">{risk_pill(flow["result"]["risk"])}{status_pill(flow["result"]["status"])}
+<span>{esc(flow["result"]["metrics"]["nodes"])} 节点</span><span>关键路径 {esc(flow["result"]["metrics"]["critical_path_minutes"])} 分钟</span>
+<span>更新 {esc(fmt_time(flow["updated_at"]))}</span></div></div>
+<div class="row"><a class="btn ghost small" href="/flow/{esc(flow["id"])}">打开</a></div></div>'''
+            for flow in flows
+        )
+        body_list = f'<div class="flow-list">{items}</div>'
+    else:
+        body_list = '''<div class="empty"><p>还没有流程。可以先创建一份客户退款审批草稿。</p>
+<form method="post" action="/demo"><button type="submit">载入示例并创建</button></form></div>'''
+    body = f'''<section class="hero card"><div class="row spread"><div><h1>退款流程，先演练再发布</h1>
+<p class="lede">把申请、核对、审批、复核和通知拆成有依赖的节点，做拓扑校验、关键路径测算和演练证据，再发布成不可变版本。</p></div>
+<a class="btn" href="/new">新建流程</a></div></section>
+{flash_block(message, kind)}
+<div class="grid grid-4">
+<div class="stat"><b>{stats["flows"]}</b><span>流程总数</span></div>
+<div class="stat"><b>{stats["published"]}</b><span>已发布</span></div>
+<div class="stat"><b>{stats["versions"]}</b><span>版本快照</span></div>
+<div class="stat"><b>{stats["high_risk"]}</b><span>高风险</span></div>
+</div>
+<div class="card"><div class="row spread"><h2>流程</h2><span class="muted small">共 {len(flows)} 个，本地持久化</span></div>{body_list}</div>
+<div class="grid grid-2"><div class="card"><h2>能做什么</h2><p>拓扑校验会拦住重名、缺失依赖、循环和多个出入口；风险评分会检查审批层级、财务角色和关键路径。发布后保存版本快照。</p></div>
+<div class="card"><h2>不做什么</h2><p>不连接真实退款系统，不执行资金动作，不把本地模拟说成真实模型结果。BYOK 只在确认发送后访问你填写的兼容端点。</p></div></div>'''
+    return layout("工作台", body, "dashboard", settings)
 
 
-def record_page(record):
-    actions = "".join(
-        f'<form method="post" action="/record/{esc(record["id"])}/act">'
-        f'<input type="hidden" name="action" value="{esc(a["value"])}">'
-        f'<label>备注 / 输入<textarea name="note" rows="3"></textarea></label>'
-        f'<button type="submit">{esc(a["label"])}</button></form>'
-        for a in domain.ACTIONS
+def field(name: str, label: str, value: Any, *, kind: str = "text", placeholder: str = "", rows: int = 5) -> str:
+    if kind == "textarea":
+        control = f'<textarea name="{esc(name)}" rows="{rows}" placeholder="{esc(placeholder)}">{esc(value)}</textarea>'
+    else:
+        control = f'<input name="{esc(name)}" type="{esc(kind)}" value="{esc(value)}" placeholder="{esc(placeholder)}">'
+    return f'<label>{esc(label)}{control}</label>'
+
+
+def page_new(values: dict[str, Any] | None = None, error: str = "") -> str:
+    values = values or {}
+    data = {
+        "title": values.get("title", ""),
+        "goal": values.get("goal", "自动核对订单并给出退款建议"),
+        "owner": values.get("owner", "客服运营"),
+        "refund_ceiling": values.get("refund_ceiling", "3000"),
+        "nodes": values.get("nodes", domain.DEFAULT_NODES),
+    }
+    body = f'''<h1>新建退款流程</h1><p class="lede">节点每行格式：<span class="mono">名称 | 角色 | 依赖1,依赖2 | SLA分钟 | 类型</span>。类型可选 start、action、approval、end、notify；留空时自动推断。</p>
+{flash_block(error, "error")}
+<div class="card"><form method="post" action="/flows">
+{field("title", "流程名称", data["title"], placeholder="客户退款审批")}
+{field("goal", "目标", data["goal"])}
+<div class="grid grid-2">{field("owner", "负责人", data["owner"])}{field("refund_ceiling", "单笔退款上限（元）", data["refund_ceiling"], kind="number")}</div>
+{field("nodes", "节点", data["nodes"], kind="textarea", rows=10, placeholder=domain.DEFAULT_NODES)}
+<div class="row"><button type="submit">创建草稿</button><a class="btn ghost" href="/">取消</a></div>
+</form></div>
+<div class="card"><h2>示例说明</h2><p>流程必须单起点、单终点；多个入口或出口需要用汇总节点合并。审批节点建议至少两个，且保留财务角色。</p></div>'''
+    return layout("新建流程", body, "new")
+
+
+def nodes_table(result: dict[str, Any]) -> str:
+    rows = "".join(
+        f'''<tr><td>{esc(node["name"])}</td><td>{esc(domain.KIND_LABEL[node["kind"]])}</td><td>{esc(node["role"])}</td>
+<td>{esc(", ".join(node["depends_on"]) or "—")}</td><td>{esc(node["sla_minutes"])} 分钟</td></tr>'''
+        for node in result["nodes"]
     )
-    return layout(domain.TITLE, f'''
-<div class="card"><a href="/">← 返回</a><h2>记录 {esc(record["id"])}</h2>
-<p><span class="status">{esc(record["result"].get("status", "saved"))}</span></p>
-<h3>业务对象</h3><pre>{esc(json.dumps(record["payload"], ensure_ascii=False, indent=2))}</pre>
-<h3>当前结果</h3><pre>{esc(json.dumps(record["result"], ensure_ascii=False, indent=2))}</pre>
-<h3>操作</h3>{actions}</div>''')
+    return f'''<table><thead><tr><th>节点</th><th>类型</th><th>角色</th><th>依赖</th><th>SLA</th></tr></thead><tbody>{rows}</tbody></table>'''
+
+
+def checks_block(result: dict[str, Any]) -> str:
+    rows = "".join(
+        f'<tr><td>{esc(check["label"])}</td><td>{check_pill(check["status"])}</td><td>{esc(check["detail"])}</td></tr>'
+        for check in result["checks"]
+    )
+    return f'<table><thead><tr><th>检查</th><th>状态</th><th>说明</th></tr></thead><tbody>{rows}</tbody></table>'
+
+
+def path_block(result: dict[str, Any]) -> str:
+    parts = []
+    for index, name in enumerate(result["order"]):
+        if index:
+            parts.append('<span class="arrow">→</span>')
+        parts.append(f'<span class="node">{esc(name)}</span>')
+    return f'<div class="path">{"".join(parts)}</div>'
+
+
+def versions_block(flow: dict[str, Any]) -> str:
+    assert STORE
+    versions = STORE.list_versions(flow["id"])
+    if not versions:
+        return '<p class="muted">还没有发布版本。发布后保存不可变快照。</p>'
+    rows = "".join(
+        f'<tr><td><a href="/flow/{esc(flow["id"])}/version/{esc(v["id"])}">v{esc(v["version"])}</a></td>'
+        f'<td>{esc(fmt_time(v["created_at"]))}</td><td>{esc(v["note"] or "—")}</td></tr>'
+        for v in versions
+    )
+    return f'<table><thead><tr><th>版本</th><th>发布时间</th><th>备注</th></tr></thead><tbody>{rows}</tbody></table>'
+
+
+def runs_block(flow: dict[str, Any]) -> str:
+    assert STORE
+    runs = STORE.list_runs(flow["id"], 12)
+    if not runs:
+        return '<p class="muted">还没有能力运行记录。</p>'
+    rows = []
+    for run in runs:
+        output = run["output"]
+        if run["capability"] == "judge":
+            summary = f'{output.get("verdict", "")} · {output.get("reason", "")}'
+        elif run["capability"] == "explain":
+            summary = output.get("narrative", "")
+        elif run["capability"] == "generate":
+            summary = f'{len(output.get("checklist", []))} 条清单，{len(output.get("cases", []))} 条用例'
+        else:
+            summary = f'演练 {output.get("status", "unverified")}'
+        rows.append(
+            f'<tr><td>{esc(run["capability"])}</td><td>{esc(run["provider"])}</td>'
+            f'<td>{esc(summary)[:220]}</td><td>{esc(fmt_time(run["created_at"]))}</td></tr>'
+        )
+    return f'<table><thead><tr><th>能力</th><th>来源</th><th>摘要</th><th>时间</th></tr></thead><tbody>{"".join(rows)}</tbody></table>'
+
+
+def simulation_block(result: dict[str, Any]) -> str:
+    simulation = result.get("simulation")
+    verification = result.get("verification", {})
+    if not simulation:
+        return '<p class="muted">还没有演练。点击下方按钮生成计划顺序，再粘贴真实演练的 PASS/FAIL。</p>'
+    rows = "".join(
+        f'<tr><td>{esc(row["seq"])}</td><td>{esc(row["node"])}</td><td>{esc(row["role"])}</td>'
+        f'<td>{esc(row["sla_minutes"])} 分钟</td><td>{esc(row["cumulative_minutes"])} 分钟</td></tr>'
+        for row in simulation
+    )
+    evidence = (
+        f'<p>证据状态：<b>{esc(verification.get("status", "unverified"))}</b>'
+        f'，通过 {len(verification.get("passed", []))} / {len(result["nodes"])} 节点。</p>'
+    )
+    if verification.get("failed"):
+        evidence += f'<p class="muted">失败：{esc(", ".join(verification["failed"]))}</p>'
+    return evidence + f'<table><thead><tr><th>#</th><th>节点</th><th>角色</th><th>SLA</th><th>累计</th></tr></thead><tbody>{rows}</tbody></table>'
+
+
+def pending_block(flow: dict[str, Any], pending: dict[str, Any] | None) -> str:
+    if not pending:
+        return ""
+    status = pending["status"]
+    if status != "pending":
+        return f'<div class="card"><h2>发送确认</h2><p>状态：{esc(status)}</p><p class="muted">{esc(pending["error"] or "")}</p></div>'
+    return f'''<div class="card" style="border-color:#f7c948;background:#fffcf2"><div class="row spread"><h2>模型发送确认</h2><span class="pill risk-medium">待确认 · {esc(pending["model"])}</span></div>
+<p>{esc(pending["preview"])}</p><p class="muted small">确认后才会发起一次网络请求；过期时间 {esc(fmt_time(pending["expires_at"]))}。已发出的上游请求不能强制终止。</p>
+<div class="row"><form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/confirm"><button type="submit">确认发送</button></form>
+<form method="post" action="/flow/{esc(flow["id"])}/pending/{esc(pending["id"])}/cancel"><button class="secondary" type="submit">取消</button></form></div></div>'''
+
+
+def capability_forms(flow: dict[str, Any], settings: dict[str, Any]) -> str:
+    remote = settings.get("provider_mode") == "byok"
+    blocks = []
+    for cap in domain.CAPABILITIES:
+        action = f"/flow/{flow['id']}/prepare/{cap['key']}" if remote else f"/flow/{flow['id']}/cap/{cap['key']}"
+        extra = ""
+        if cap["key"] == "observe":
+            extra = '<label>演练输出<textarea name="output" rows="4" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>'
+        blocks.append(
+            f'''<div class="cap"><h3>{esc(cap["label"])}</h3><p>{esc(cap["hint"])}</p>
+<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览" if remote else "本地运行"}</button></form></div>'''
+        )
+    return f'<div class="grid grid-2">{"".join(blocks)}</div>'
+
+
+def page_flow(
+    flow: dict[str, Any],
+    *,
+    pending: dict[str, Any] | None = None,
+    message: str = "",
+    kind: str = "info",
+) -> str:
+    result = flow["result"]
+    settings = STORE.get_settings()  # type: ignore[union-attr]
+    verification = result.get("verification", {})
+    if result["status"] == "published" and not int(result.get("revision", 0)):
+        publish = '<span class="pill status-published">已发布，修订后可发新版本</span>'
+    else:
+        publish = f'''<form method="post" action="/flow/{esc(flow["id"])}/act" class="row">
+<input type="hidden" name="action" value="publish">
+<input name="note" placeholder="版本备注（可选）" style="max-width:240px;margin:0">
+<label class="row small" style="margin:0"><input type="checkbox" name="confirm" value="1" style="width:auto;margin:0"> 确认发布</label>
+<button class="small" type="submit">发布</button></form>'''
+    archive = (
+        f'''<form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="restore"><button class="ghost small" type="submit">恢复草稿</button></form>'''
+        if result["status"] == "archived"
+        else f'''<form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="archive"><button class="ghost small" type="submit">归档</button></form>'''
+    )
+    nodes_value = "\n".join(
+        f'{node["name"]} | {node["role"]} | {",".join(node["depends_on"])} | {node["sla_minutes"]} | {node["kind"]}'
+        for node in result["nodes"]
+    )
+    body = f'''<div class="row spread"><div><div class="row"><a href="/">← 工作台</a>{status_pill(result["status"])}{risk_pill(result["risk"])}</div>
+<h1>{esc(result["title"])}</h1><p class="lede">{esc(result["goal"])}</p></div>
+<div class="row">{publish}{archive}<a class="btn ghost small" href="/flow/{esc(flow["id"])}/export">导出 JSON</a></div></div>
+{flash_block(message, kind)}
+<div class="grid grid-4"><div class="stat"><b>{result["metrics"]["nodes"]}</b><span>节点</span></div>
+<div class="stat"><b>{result["metrics"]["critical_path_minutes"]}</b><span>关键路径分钟</span></div>
+<div class="stat"><b>{result["metrics"]["approval_count"]}</b><span>审批节点</span></div>
+<div class="stat"><b>{esc(result["decision"])}</b><span>发布判断</span></div></div>
+{pending_block(flow, pending)}
+<div class="card"><div class="row spread"><h2>流程结构</h2><span class="muted small">版本 v{esc(result["version"])} · 修订 {esc(result.get("revision", 0))} · 负责人 {esc(result["owner"])}</span></div>
+<p>{path_block(result)}</p>{nodes_table(result)}</div>
+<div class="grid grid-2"><div class="card"><h2>发布前检查</h2>{checks_block(result)}</div>
+<div class="card"><h2>风险与建议</h2><p>单笔退款上限：<b>¥{result["refund_ceiling"]:,.2f}</b></p><ul>{''.join(f"<li>{esc(item)}</li>" for item in result["findings"])}</ul></div></div>
+<div class="card"><div class="row spread"><h2>演练与证据</h2><span class="muted small">证据状态：{esc(verification.get("status", "unverified"))}</span></div>
+{simulation_block(result)}
+<div class="row"><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="simulate"><button class="secondary small" type="submit">生成演练顺序</button></form></div>
+<h3>回填演练结果</h3><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
+<label>每行一个结果<textarea name="output" rows="5" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>
+<button class="small" type="submit">保存证据</button></form></div>
+<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式先出预览，确认后才发起一次调用。生成结果只作审阅参考。</p>{capability_forms(flow, settings)}</div>
+<div class="grid grid-2"><div class="card"><h2>版本历史</h2>{versions_block(flow)}</div><div class="card"><h2>最近运行</h2>{runs_block(flow)}</div></div>
+<div class="card"><details><summary>修订流程内容</summary><form method="post" action="/flow/{esc(flow["id"])}/edit">
+{field("title", "流程名称", result["title"])}{field("goal", "目标", result["goal"])}
+<div class="grid grid-2">{field("owner", "负责人", result["owner"])}{field("refund_ceiling", "单笔退款上限（元）", result["refund_ceiling"], kind="number")}</div>
+{field("nodes", "节点", nodes_value, kind="textarea", rows=10)}
+<button type="submit">保存修订并重新校验</button></form></details></div>'''
+    return layout(result["title"], body, "dashboard", settings)
+
+
+def page_version(flow: dict[str, Any], version: dict[str, Any]) -> str:
+    result = version["result"]
+    body = f'''<p><a href="/flow/{esc(flow["id"])}">← 返回流程</a></p><h1>{esc(result["title"])} · v{esc(version["version"])}</h1>
+<p class="lede">发布于 {esc(fmt_time(version["created_at"]))}；备注：{esc(version["note"] or "—")}</p>
+<div class="card"><h2>版本快照</h2>{path_block(result)}{nodes_table(result)}</div>
+<div class="card"><h2>发布时检查</h2>{checks_block(result)}</div>
+<div class="card"><pre>{esc(json.dumps(result, ensure_ascii=False, indent=2))}</pre></div>'''
+    return layout(f"v{version['version']}", body, "dashboard")
+
+
+def page_settings(message: str = "", kind: str = "info") -> str:
+    assert STORE
+    settings = STORE.get_settings()
+    key_hint = settings.get("key_hint") or "未保存"
+    byok = settings.get("provider_mode") == "byok"
+    body = f'''<h1>设置</h1><p class="lede">默认使用本地确定性能力。BYOK 仅用于把流程摘要发送到你填写的 OpenAI 兼容端点；Key 服务端加密保存，页面不显示明文。</p>
+{flash_block(message, kind)}
+<div class="card"><h2>模型运行方式</h2><form method="post" action="/settings">
+<label>模式<select name="provider_mode"><option value="local-simulation" {"selected" if not byok else ""}>本地模拟（默认，不联网）</option><option value="byok" {"selected" if byok else ""}>BYOK 模型（确认后联网）</option></select></label>
+{field("base_url", "兼容端点", settings.get("base_url", ""), placeholder="https://api.example.com/v1")}
+{field("model_name", "模型名称", settings.get("model_name", "flow-draft-local"), placeholder="provider-model")}
+{field("api_key", "API Key（留空则保留已保存值）", "", kind="password", placeholder="仅写入，不回显")}
+<div class="grid grid-3">{field("timeout_seconds", "单次超时（秒，1–60）", settings["timeout_seconds"], kind="number")}
+{field("max_output_tokens", "输出上限（tokens，64–4000）", settings["max_output_tokens"], kind="number")}
+{field("daily_run_limit", "每日 BYOK 次数（1–200）", settings["daily_run_limit"], kind="number")}</div>
+{field("note", "备注", settings.get("note", ""), kind="textarea", rows=3)}
+<p class="small muted">已保存 Key：<span class="mono">{esc(key_hint)}</span>。今天已用 BYOK {esc(STORE.remote_attempts_today())} 次。</p>
+<label class="row small"><input type="checkbox" name="clear_key" value="1" style="width:auto;margin:0"> 清除已保存 Key</label>
+<div class="row"><button type="submit">保存设置</button></div></form>
+<form method="post" action="/settings/check"><button class="secondary" type="submit">检查连接（不发起对话）</button></form></div>
+<div class="card"><h2>边界</h2><ul><li>Key 使用 AES-GCM 加密，密文和明文都不进入页面与导出。</li>
+<li>发送预览绑定端点、模型、Key 指纹、超时和输出上限；改 Key 后旧预览作废。</li>
+<li>待确认请求 10 分钟过期；已发出的上游请求不能强制终止。</li>
+<li>模型失败会记录失败并按本地规则生成回退结果，不会静默重试。</li></ul></div>'''
+    return layout("设置", body, "settings", settings)
+
+
+def page_help() -> str:
+    body = '''<h1>帮助与边界</h1><div class="card"><h2>一条退款流程怎么走</h2>
+<ol><li>新建草稿，填写单起点、单终点和有依赖的节点。</li><li>看发布前检查与风险建议，必要时修订。</li><li>生成演练顺序，把真实或合成演练的 PASS/FAIL 回填。</li><li>演练通过后勾选确认并发布，系统保存不可变版本快照。</li></ol></div>
+<div class="card"><h2>节点格式</h2><p class="mono">名称 | 角色 | 依赖1,依赖2 | SLA分钟 | start/action/approval/end/notify</p>
+<p>依赖留空表示起点；没有后续节点表示终点。系统要求恰好一个起点和一个终点，循环依赖会被阻断。</p></div>
+<div class="card"><h2>不声称的能力</h2><ul><li>不连接真实退款、支付或工单系统。</li><li>不执行资金动作，也不替代真实审批。</li><li>本地能力是确定性规则，不是大模型。</li><li>BYOK 只验证了合成 HTTP 端点，不等于商用验收。</li></ul></div>'''
+    return layout("帮助", body, "help")
+
+
+def page_not_found(message: str = "页面不存在") -> str:
+    return layout("未找到", f'<div class="card"><h1>404</h1><p>{esc(message)}</p><a class="btn" href="/">回工作台</a></div>')
+
+
+def _redirect(location: str) -> tuple[int, str, dict[str, str]]:
+    return 303, "", {"Location": location}
+
+
+def _flash_redirect(path: str, message: str, kind: str = "info") -> tuple[int, str, dict[str, str]]:
+    sep = "&" if "?" in path else "?"
+    return _redirect(path + sep + urlencode({"msg": message, "kind": kind}))
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code, body):
+    server_version = "FlowDraft/0.2"
+
+    def _send(self, code: int, body: str, headers: dict[str, str] | None = None) -> None:
         data = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
-    def _read_form(self):
+    def _json(self, code: int, payload: Any) -> None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_form(self) -> dict[str, str]:
         length = min(int(self.headers.get("Content-Length", "0")), 1_000_000)
         raw = self.rfile.read(length).decode("utf-8")
-        return {k: v[-1] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+        return {key: values[-1] for key, values in parse_qs(raw, keep_blank_values=True).items()}
 
-    def do_GET(self):
+    def _query(self) -> dict[str, str]:
+        return {key: values[-1] for key, values in parse_qs(urlparse(self.path).query).items()}
+
+    def do_GET(self) -> None:
+        assert STORE
         path = urlparse(self.path).path
+        query = self._query()
         if path == "/":
-            return self._send(200, index_page())
-        if path == "/api/records":
-            data = json.dumps(STORE.list(domain.KIND), ensure_ascii=False).encode("utf-8")
+            return self._send(200, page_dashboard(query.get("msg", ""), query.get("kind", "info")))
+        if path == "/new":
+            return self._send(200, page_new())
+        if path == "/settings":
+            return self._send(200, page_settings(query.get("msg", ""), query.get("kind", "info")))
+        if path == "/help":
+            return self._send(200, page_help())
+        if path == "/health":
+            return self._json(200, {"status": "ok", "product": domain.TITLE, "version": domain.VERSION})
+        if path == "/api/flows":
+            return self._json(200, {"flows": STORE.list_flows(), "stats": STORE.stats()})
+        match = re.fullmatch(r"/api/flows/([a-f0-9]{12})", path)
+        if match:
+            flow = STORE.get_flow(match.group(1))
+            if flow:
+                return self._json(200, {**flow, "versions": STORE.list_versions(flow["id"]), "runs": STORE.list_runs(flow["id"])})
+            return self._json(404, {"error": "not found"})
+        match = re.fullmatch(r"/flow/([a-f0-9]{12})", path)
+        if match:
+            flow = STORE.get_flow(match.group(1))
+            if not flow:
+                return self._send(404, page_not_found("流程不存在"))
+            pending = STORE.get_pending(query["pending"], flow["id"]) if query.get("pending") else None
+            return self._send(200, page_flow(flow, pending=pending, message=query.get("msg", ""), kind=query.get("kind", "info")))
+        match = re.fullmatch(r"/flow/([a-f0-9]{12})/export", path)
+        if match:
+            flow = STORE.get_flow(match.group(1))
+            if not flow:
+                return self._send(404, page_not_found("流程不存在"))
+            payload = {"flow": flow, "versions": STORE.list_versions(flow["id"]), "runs": STORE.list_runs(flow["id"], 100)}
+            data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="flow-{flow["id"]}.json"')
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
-        match = re.fullmatch(r"/record/([a-f0-9]+)", path)
+        match = re.fullmatch(r"/flow/([a-f0-9]{12})/version/([a-f0-9]{12})", path)
         if match:
-            record = STORE.get(match.group(1))
-            if record:
-                return self._send(200, record_page(record))
-        return self._send(404, layout("未找到", "<div class=card>记录不存在。</div>"))
+            flow = STORE.get_flow(match.group(1))
+            version = STORE.get_version(match.group(2))
+            if flow and version and version["flow_id"] == flow["id"]:
+                return self._send(200, page_version(flow, version))
+            return self._send(404, page_not_found("版本不存在"))
+        return self._send(404, page_not_found())
 
-    def do_POST(self):
+    def do_POST(self) -> None:
+        assert STORE
         path = urlparse(self.path).path
         form = self._read_form()
         try:
-            if path == "/create":
-                result = domain.create(form, existing=STORE.list(domain.KIND))
-                STORE.save(domain.KIND, form, result)
-                return self._send(303, "")
-            match = re.fullmatch(r"/record/([a-f0-9]+)/act", path)
+            if path == "/flows":
+                result = domain.create(form)
+                flow = STORE.save_flow(form, result)
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "草稿已创建", "success"))
+            if path == "/demo":
+                demo = domain.demo()
+                flow = STORE.save_flow({"title": "客户退款审批", "goal": "核对订单并生成退款建议", "nodes": domain.DEFAULT_NODES}, demo["created"])
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "示例已创建；先演练再发布", "success"))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/act", path)
             if match:
-                record = STORE.get(match.group(1))
-                if not record:
-                    raise ValueError("记录不存在")
-                action = form.get("action", "")
-                result = domain.act(record, action, form)
-                STORE.update_result(record["id"], result)
-                return self._send(303, "")
-        except ValueError as exc:
-            return self._send(400, layout(domain.TITLE, f'<div class="card"><p>输入无效：{esc(exc)}</p><a href="/">返回</a></div>'))
-        return self._send(404, layout("未找到", "<div class=card>路径不存在。</div>"))
+                flow = STORE.get_flow(match.group(1))
+                if not flow:
+                    raise ValueError("流程不存在")
+                result = domain.act(flow, form.get("action", ""), form)
+                STORE.update_flow(flow["id"], result)
+                if form.get("action") == "publish":
+                    STORE.save_version(flow["id"], result["version"], result, form.get("note", ""))
+                    return self._send(*_flash_redirect(f'/flow/{flow["id"]}', f'v{result["version"]} 已发布并保存快照', "success"))
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "已更新", "success"))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/edit", path)
+            if match:
+                flow = STORE.get_flow(match.group(1))
+                if not flow:
+                    raise ValueError("流程不存在")
+                result = domain.revise(flow, form)
+                STORE.update_flow(flow["id"], result)
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "修订已保存，旧演练证据已失效", "success"))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/cap/(\w+)", path)
+            if match:
+                flow = STORE.get_flow(match.group(1))
+                if not flow:
+                    raise ValueError("流程不存在")
+                output = ai.run_local(STORE, flow, match.group(2), form)
+                if match.group(2) == "observe" and output.get("status"):
+                    result = dict(flow["result"])
+                    result["verification"] = output
+                    STORE.update_flow(flow["id"], result)
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "本地能力已运行", "success"))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/prepare/(\w+)", path)
+            if match:
+                flow = STORE.get_flow(match.group(1))
+                if not flow:
+                    raise ValueError("流程不存在")
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") != "byok":
+                    raise ValueError("当前不是 BYOK 模式")
+                key = STORE.get_api_key()
+                messages = ai.messages_for(flow["result"], match.group(2), form)
+                preview = ai.preview_text(flow["result"], match.group(2), settings)
+                request = ai.request_for(settings, messages)
+                request["base_url"] = settings["base_url"]
+                request["key_fingerprint"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+                pending = STORE.create_pending(
+                    flow["id"],
+                    match.group(2),
+                    form,
+                    messages,
+                    preview,
+                    request,
+                    provider="byok",
+                    model=settings["model_name"],
+                    daily_limit=int(settings["daily_run_limit"]),
+                )
+                return self._send(*_redirect(f'/flow/{flow["id"]}?pending={pending["id"]}'))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/pending/([a-f0-9]{12})/cancel", path)
+            if match:
+                flow = STORE.get_flow(match.group(1))
+                if not flow:
+                    raise ValueError("流程不存在")
+                if not STORE.cancel_pending(match.group(2), flow["id"]):
+                    raise ValueError("只能取消待确认的发送")
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "发送已取消", "success"))
+            match = re.fullmatch(r"/flow/([a-f0-9]{12})/pending/([a-f0-9]{12})/confirm", path)
+            if match:
+                return self._confirm(match.group(1), match.group(2))
+            if path == "/settings":
+                STORE.save_settings(form)
+                return self._send(*_flash_redirect("/settings", "设置已保存", "success"))
+            if path == "/settings/check":
+                settings = STORE.get_settings()
+                if settings.get("provider_mode") != "byok":
+                    return self._send(*_flash_redirect("/settings", "本地模式不需要连接检查", "info"))
+                key = str(form.get("api_key", "")).strip() or STORE.get_api_key()
+                base_url = str(form.get("base_url", "")).strip() or settings["base_url"]
+                model.probe(base_url, key, int(settings["timeout_seconds"]))
+                return self._send(*_flash_redirect("/settings", "连接检查通过（未发起对话）", "success"))
+        except (ValueError, model.ModelError) as exc:
+            target = "/" if path == "/flows" else "/settings" if path.startswith("/settings") else path.split("/pending/")[0].split("/cap/")[0].split("/prepare/")[0]
+            if path == "/flows":
+                return self._send(400, page_new(form, str(exc)))
+            return self._send(*_flash_redirect(target, str(exc), "error"))
+        except Exception as exc:  # noqa: BLE001 - last-resort page for unexpected storage/render errors
+            return self._send(500, layout("运行失败", f'<div class="card"><h1>运行失败</h1><p>{esc(exc)}</p><a class="btn" href="/">回工作台</a></div>'))
+        return self._send(404, page_not_found())
 
-    def log_message(self, fmt, *args):
+    def _confirm(self, flow_id: str, pending_id: str) -> None:
+        assert STORE
+        flow = STORE.get_flow(flow_id)
+        if not flow:
+            raise ValueError("流程不存在")
+        settings = STORE.get_settings()
+        pending = STORE.claim_pending(pending_id, flow_id, int(settings["daily_run_limit"]))
+        request = pending["request"]
+        try:
+            key = STORE.get_api_key()
+            fingerprint = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+            if fingerprint != request.get("key_fingerprint"):
+                raise ValueError("API Key 已在预览后更改，旧发送确认作废")
+            response = model.complete(
+                base_url=request["base_url"],
+                api_key=key,
+                model=request["model"],
+                messages=request["messages"],
+                max_tokens=int(request["max_tokens"]),
+                timeout=float(request["timeout"]),
+            )
+            output = ai.result_from_model(response, pending["capability"], flow["result"])
+        except Exception as exc:  # noqa: BLE001 - every provider/parse failure gets a visible local fallback
+            STORE.fail_pending(pending_id, str(exc))
+            fallback = domain.capability(flow["result"], pending["capability"], pending["payload"])
+            STORE.save_run(flow_id, pending["capability"], pending["payload"], fallback, provider="local-fallback")
+            result = dict(flow["result"])
+            result["last_capability_error"] = f"{pending['capability']}: {str(exc)[:500]}"
+            if pending["capability"] == "observe" and fallback.get("status"):
+                result["verification"] = fallback
+            STORE.update_flow(flow_id, result)
+            return self._send(*_flash_redirect(f"/flow/{flow_id}", f"模型失败，已回退本地能力：{exc}", "error"))
+        STORE.save_run(
+            flow_id,
+            pending["capability"],
+            pending["payload"],
+            output,
+            provider="byok",
+            model=request["model"],
+            latency_ms=response.latency_ms,
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
+        )
+        STORE.complete_pending(pending_id)
+        if pending["capability"] == "observe" and output.get("status"):
+            result = dict(flow["result"])
+            result["verification"] = {
+                "status": output["status"],
+                "passed": output.get("passed", []),
+                "failed": output.get("failed", []),
+                "missing": output.get("missing", []),
+                "notes": output.get("notes", []),
+            }
+            STORE.update_flow(flow_id, result)
+        return self._send(*_flash_redirect(f"/flow/{flow_id}", "模型调用完成，结果已保存", "success"))
+
+    def log_message(self, fmt: str, *args: Any) -> None:
         return
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
     global STORE
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8080)
@@ -139,7 +632,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     STORE = Store(args.db)
     server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
-    print(f"{domain.TITLE} running at http://127.0.0.1:{args.port}")
+    print(f"{domain.TITLE} v{domain.VERSION} running at http://127.0.0.1:{args.port}")
     server.serve_forever()
 
 

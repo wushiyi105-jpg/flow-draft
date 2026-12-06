@@ -4,14 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flow-draft"
-version = "0.1.0"
-description = "目标转可执行工作流"
+version = "0.2.0"
+description = "版本化退款审批流程工作台"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["cryptography>=42"]
 authors = [{name = "小米"}]
+
+[project.optional-dependencies]
+ui = ["playwright>=1.49"]
 
 [project.scripts]
 flow-draft = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
