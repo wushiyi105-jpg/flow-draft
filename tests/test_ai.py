@@ -160,7 +160,7 @@ class FlowDraftAITest(unittest.TestCase):
         text = ai.preview_text(self.result, "judge", {"model_name": "synthetic"})
         self.assertIn("确认前不会联网", text)
         self.assertIn("synthetic", text)
-        self.assertIn("第 1/3 次请求", text)
+        self.assertIn("第 1/3 次模型请求", text)
 
 
 if __name__ == "__main__":
