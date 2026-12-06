@@ -93,7 +93,7 @@ details{{margin-top:12px}} summary{{cursor:pointer;font-weight:650;color:var(--b
 .empty{{text-align:center;padding:36px 18px;color:var(--muted)}} .mono{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}}
 .kv{{display:grid;grid-template-columns:140px 1fr;gap:7px 12px}} .kv dt{{color:var(--muted)}} .kv dd{{margin:0}}
 @media(max-width:900px){{.grid-4{{grid-template-columns:repeat(2,1fr)}} .grid-3{{grid-template-columns:1fr}} .grid-2{{grid-template-columns:1fr}}}}
-@media(max-width:560px){{.topbar{{padding:10px 14px;gap:10px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table{{display:block;overflow-x:auto;white-space:nowrap}} .card{{padding:15px}} form.row{{display:block}} form.row input:not([type=checkbox]){{max-width:100%!important;width:100%;margin:6px 0}} form.row button{{margin-top:6px}}}}
+@media(max-width:560px){{.topbar{{padding:10px 14px;gap:10px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table,tbody,tr,td,th{{display:block;width:100%;white-space:normal}} thead{{display:none}} tr{{border:1px solid var(--line);border-radius:10px;margin:8px 0;padding:6px 8px}} td,th{{border:0;padding:4px 2px}} .card{{padding:15px}} form.row{{display:block}} form.row input:not([type=checkbox]){{max-width:100%!important;width:100%;margin:6px 0}} form.row button{{margin-top:6px}}}}
 </style></head><body>{nav(active, settings)}<main class="wrap">{body}</main></body></html>'''
 
 
