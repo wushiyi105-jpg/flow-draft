@@ -97,7 +97,7 @@ pre{{white-space:pre-wrap;word-break:break-word;background:#101828;color:#e4e7ec
 .path{{display:flex;gap:6px;flex-wrap:wrap;align-items:center}} .path span.node{{background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:5px 8px}} .path span.arrow{{color:#98a2b3}}
 .cap{{border:1px solid var(--line);border-radius:12px;padding:14px;background:#fcfcfd}} .cap h3{{margin:0 0 4px}} .cap p{{margin:0 0 10px;color:var(--muted);font-size:13px}}
 details{{margin-top:12px}} summary{{cursor:pointer;font-weight:650;color:var(--brand)}}
-.empty{{text-align:center;padding:36px 18px;color:var(--muted)}} .mono{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}}
+.empty{{text-align:center;padding:36px 18px;color:var(--muted)}} .mono{{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;overflow-wrap:anywhere;word-break:break-word}}
 .kv{{display:grid;grid-template-columns:140px 1fr;gap:7px 12px}} .kv dt{{color:var(--muted)}} .kv dd{{margin:0}}
 @media(max-width:900px){{.grid-4{{grid-template-columns:repeat(2,1fr)}} .grid-3{{grid-template-columns:1fr}} .grid-2{{grid-template-columns:1fr}}}}
 @media(max-width:560px){{.topbar{{display:grid;grid-template-columns:1fr auto;align-items:center;padding:10px 14px;gap:8px}} .brand{{grid-column:1;grid-row:1}} .mode{{grid-column:2;grid-row:1}} nav{{grid-column:1/-1;grid-row:2;width:100%;justify-content:space-between;gap:0}} nav a{{padding:6px 5px}} .wrap{{margin:20px auto;padding:0 14px}} h1{{font-size:24px}} .grid-4{{grid-template-columns:1fr 1fr}} .flow-item{{display:block}} .kv{{grid-template-columns:1fr}} table,tbody,tr,td,th{{display:block;width:100%;white-space:normal}} thead{{display:none}} tr{{border:1px solid var(--line);border-radius:10px;margin:8px 0;padding:6px 8px}} td,th{{border:0;padding:4px 2px}} .card{{padding:15px}} form.row{{display:block}} form.row input:not([type=checkbox]){{max-width:100%!important;width:100%;margin:6px 0}} form.row button{{margin-top:6px}}}}
@@ -656,6 +656,7 @@ class Handler(BaseHTTPRequestHandler):
                 verification = dict(actual)
                 output = {
                     **actual,
+                    "authoritative": False,
                     "model_notes": loop_output.get("notes", []),
                     "model_claim": loop_output.get("model_claim", {}),
                     "_trace": loop_output.get("_trace", []),
