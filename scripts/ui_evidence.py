@@ -227,6 +227,7 @@ def keyboard_main_flow(page, base: str, out: Path, manifest: list, port: int) ->
     page.keyboard.type("只用键盘创建、发布并导出")
     tab_to(page, lambda info: info["tag"] == "BUTTON" and "创建草稿" in info["text"])
     page.keyboard.press("Enter")
+    page.wait_for_url(re.compile(r"/flow/[a-f0-9]{12}"), timeout=10000)
     page.wait_for_load_state("networkidle")
     match = re.search(r"/flow/([a-f0-9]{12})", page.url)
     if not match:
@@ -252,7 +253,7 @@ def keyboard_main_flow(page, base: str, out: Path, manifest: list, port: int) ->
     tab_to(page, lambda info: info["tag"] == "BUTTON" and info["text"] == "发布")
     capture_focused(page, f"/flow/{flow_id}", "19-keyboard-publish-1280.png", out, 1280, manifest)
     page.keyboard.press("Enter")
-    page.wait_for_load_state("networkidle")
+    page.get_by_text("已发布").first.wait_for(timeout=10000)
     body = page.locator("body").inner_text()
     if "已发布" not in body:
         raise AssertionError("keyboard publish did not complete")
