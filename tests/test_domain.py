@@ -39,7 +39,11 @@ class FlowDraftDomainTest(unittest.TestCase):
 
     def test_missing_dependency_rejected(self):
         with self.assertRaisesRegex(ValueError, "依赖不存在"):
-            domain.create(flow(nodes="a\nb | a\nc | missing"))
+            domain.create(
+                flow(
+                    nodes="a | 客服 |  | 10 | start\nb | 客服 | a | 10 | action\nc | 财务 | missing | 10 | end"
+                )
+            )
 
     def test_multiple_roots_rejected(self):
         with self.assertRaisesRegex(ValueError, "只有一个起点"):

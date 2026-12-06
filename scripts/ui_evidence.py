@@ -50,7 +50,13 @@ def capture(page, base: str, path: str, filename: str, out: Path, width: int, he
     page.goto(base + path, wait_until="networkidle")
     overflow = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 2")
     if overflow:
-        raise AssertionError(f"horizontal overflow at {width}px: {path}")
+        offenders = page.evaluate(
+            """() => [...document.querySelectorAll('*')]
+              .filter(el => el.getBoundingClientRect().right > window.innerWidth + 2)
+              .slice(0, 8)
+              .map(el => `${el.tagName}.${el.className}`.slice(0, 120))"""
+        )
+        raise AssertionError(f"horizontal overflow at {width}px: {path}; {offenders}")
     target = out / filename
     page.screenshot(path=str(target), full_page=True)
     data = target.read_bytes()
