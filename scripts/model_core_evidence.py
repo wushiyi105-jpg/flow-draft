@@ -174,7 +174,8 @@ def main() -> None:
             assert status == 200 and "模型任务不可用，等待配置" in body
             before = StubModel.calls
             status, headers, _ = request(port, "POST", f"/flow/{flow1}/prepare/judge", {})
-            assert status == 303 and "model=missing" in headers.get("Location", "")
+            assert status == 303 and "msg=" in headers.get("Location", "")
+            assert "模型任务不可用" in request(port, "GET", headers["Location"])[2]
             assert StubModel.calls == before
             assert server.STORE.list_runs(flow1) == []
             status, _, _ = request(port, "POST", f"/flow/{flow1}/cap/judge", {})

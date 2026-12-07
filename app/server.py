@@ -417,9 +417,9 @@ def page_flow(
 <div class="card"><div class="row spread"><h2>演练与证据</h2><span class="muted small">证据状态：{esc(verification.get("status", "unverified"))}</span></div>
 {simulation_block(result)}
 <div class="row"><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="simulate"><button class="secondary small" type="submit">生成演练顺序</button></form></div>
-<h3>回填演练结果</h3><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
+<h3>回填演练结果（本地草稿）</h3><p class="small muted">此表单不调用模型，只生成本地规则草稿，不更新正式证据；正式发布请用下方「观察」模型能力。</p><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
 <label>每行一个结果<textarea name="output" rows="5" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>
-<button class="small" type="submit">保存证据</button></form></div>
+<button class="small" type="submit">保存本地草稿证据</button></form></div>
 <div class="card"><h2>能力</h2><p class="muted">默认主路径要求 BYOK 模型：每次请求展示完整消息与摘要，逐次确认后才发起一次只读工具请求。观察证据由本机按授权版本重算；正式发布还要求当前版本的模型判断。本地规则按钮只生成明确标注的草稿，不能发布。</p>{capability_forms(flow, settings)}</div>
 <div class="grid grid-2"><div class="card"><h2>版本历史</h2>{versions_block(flow)}</div><div class="card"><h2>最近运行</h2>{runs_block(flow)}</div></div>
 <div class="card"><details><summary>修订流程内容</summary><form method="post" action="/flow/{esc(flow["id"])}/edit">
@@ -588,6 +588,23 @@ class Handler(BaseHTTPRequestHandler):
                 flow = STORE.get_flow(match.group(1))
                 if not flow:
                     raise ValueError("流程不存在")
+                if form.get("action") == "observe":
+                    output = domain.observe(flow["result"], str(form.get("output", "")))
+                    output["_meta"] = {
+                        "provider": "local-draft",
+                        "draft": True,
+                        "formal": False,
+                        "notice": "直填演练文本只生成本地规则草稿，不更新正式证据，不能发布",
+                    }
+                    output["draft"] = True
+                    STORE.save_run(flow["id"], "observe", dict(form), output, provider="local-draft")
+                    return self._send(
+                        *_flash_redirect(
+                            f'/flow/{flow["id"]}',
+                            "本地规则草稿已保存；正式发布必须使用「观察」模型能力",
+                            "success",
+                        )
+                    )
                 model_review = latest_model_judgment(flow) if form.get("action") == "publish" else None
                 result = domain.act(flow, form.get("action", ""), form, model_review=model_review)
                 STORE.update_flow(flow["id"], result)
@@ -684,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                 model.probe(base_url, key, int(settings["timeout_seconds"]))
                 return self._send(*_flash_redirect("/settings", "连接检查通过（未发起对话）", "success"))
         except (ValueError, model.ModelError) as exc:
-            target = "/" if path == "/flows" else "/settings" if path.startswith("/settings") else path.split("/pending/")[0].split("/cap/")[0].split("/prepare/")[0]
+            target = "/" if path == "/flows" else "/settings" if path.startswith("/settings") else path.split("/pending/")[0].split("/cap/")[0].split("/prepare/")[0].split("/act")[0]
             if path == "/flows":
                 return self._send(400, page_new(form, str(exc)))
             return self._send(*_flash_redirect(target, str(exc), "error"))

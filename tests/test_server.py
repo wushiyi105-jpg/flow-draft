@@ -296,7 +296,7 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "unverified")
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(status, 303)
-        self.assertIn("模型", self.follow(headers))
+        self.assertIn("证据", self.follow(headers))
         self.assertEqual(server.STORE.list_versions(flow_id), [])
 
     def test_default_model_unavailable_prepare_is_blocked(self):
@@ -338,8 +338,10 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(status, 303)
         pending_id = self.next_pending_id(headers)
         self.assertIsNotNone(pending_id)
-        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
-        self.assertEqual(status, 303)
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        headers = self.confirm(flow_id, next_id)
         self.assertIn("非法", self.follow(headers))
         kinds = {(run["capability"], run["provider"]) for run in server.STORE.list_runs(flow_id)}
         self.assertIn(("judge", "local-draft"), kinds)
@@ -355,8 +357,10 @@ class FlowDraftServerTest(unittest.TestCase):
         self.confirm_capability(flow_id, "observe", output=self.flow_pass_text(flow_id))
         ModelStub.fail = True
         _, pending_id = self.prepare(flow_id, "judge")
-        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
-        self.assertEqual(status, 303)
+        headers = self.confirm(flow_id, pending_id)
+        next_id = self.next_pending_id(headers)
+        self.assertIsNotNone(next_id)
+        headers = self.confirm(flow_id, next_id)
         self.assertIn("不能发布", self.follow(headers))
         verification = server.STORE.get_flow(flow_id)["result"]["verification"]
         self.assertEqual(verification["status"], "passed")
