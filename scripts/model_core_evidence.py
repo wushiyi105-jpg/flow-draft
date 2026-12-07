@@ -255,9 +255,16 @@ def main() -> None:
             status, headers, _ = request(port, "POST", f"/flow/{flow3}/prepare/judge", {})
             assert status == 303
             pid = pending(headers)
-            status, headers, _ = request(port, "POST", f"/flow/{flow3}/pending/{pid}/confirm", {})
-            assert status == 303
-            assert "非法" in request(port, "GET", headers["Location"])[2]
+            last = headers
+            for _ in range(8):
+                status, headers, _ = request(port, "POST", f"/flow/{flow3}/pending/{pid}/confirm", {})
+                assert status == 303
+                last = headers
+                try:
+                    pid = pending(headers)
+                except AssertionError:
+                    break
+            assert "不合法" in request(port, "GET", last["Location"])[2]
             verification_after = server.STORE.get_flow(flow3)["result"]["verification"]
             assert verification_after["status"] == verification_before["status"]
             assert verification_after["model_supported"] is True

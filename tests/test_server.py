@@ -293,7 +293,8 @@ class FlowDraftServerTest(unittest.TestCase):
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
         self.assertEqual(status, 303)
         self.assertIn("模型", self.follow(headers))
-        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "unverified")
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "passed")
+        self.assertFalse(server.STORE.get_flow(flow_id)["result"]["verification"]["model_supported"])
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(status, 303)
         self.assertIn("证据", self.follow(headers))
@@ -358,9 +359,7 @@ class FlowDraftServerTest(unittest.TestCase):
         ModelStub.fail = True
         _, pending_id = self.prepare(flow_id, "judge")
         headers = self.confirm(flow_id, pending_id)
-        next_id = self.next_pending_id(headers)
-        self.assertIsNotNone(next_id)
-        headers = self.confirm(flow_id, next_id)
+        self.assertIsNone(self.next_pending_id(headers))
         self.assertIn("不能发布", self.follow(headers))
         verification = server.STORE.get_flow(flow_id)["result"]["verification"]
         self.assertEqual(verification["status"], "passed")
