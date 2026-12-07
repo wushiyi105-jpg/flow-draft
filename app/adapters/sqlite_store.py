@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .. import migrations, security
+from .. import domain, migrations, security
 
 
 def _now() -> str:
@@ -162,6 +162,139 @@ class Store:
                 (vid, flow_id, version, json.dumps(result, ensure_ascii=False), note[:500], _now()),
             )
         return self.get_version(vid)  # type: ignore[return-value]
+
+    def publish_flow(
+        self,
+        fid: str,
+        expected_result: dict[str, Any],
+        expected_judgment: dict[str, Any],
+        result: dict[str, Any],
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Atomically recheck the confirmed snapshot, publish the flow and snapshot a version.
+
+        The HTTP layer may read the flow and its latest model judgment before the
+        user confirms.  Both can change in the meantime because the server is
+        threaded.  This method takes an immediate write lock, re-reads the flow,
+        re-derives the latest judgment from ``ai_runs`` and only then updates the
+        flow and inserts the version row in the same transaction.  A revision,
+        evidence change, new judgment, duplicate publish or interrupted write
+        therefore either rolls back completely or is rejected as a conflict.
+        """
+        expected_core = domain.core_digest(expected_result)
+        expected_version = int(expected_result.get("version", 0))
+        expected_revision = int(expected_result.get("revision", 0))
+        expected_status = str(expected_result.get("status", ""))
+        expected_run_id = str(expected_judgment.get("run_id", ""))
+        expected_verdict = str(expected_judgment.get("verdict", ""))
+        new_version = int(result.get("version", 0))
+
+        with self._db() as conn:
+            # Acquire a database write lock before the reads so no other request
+            # can commit a revision, evidence or judgment between the checks and
+            # the two writes below.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT result FROM flows WHERE id=?", (fid,)).fetchone()
+            if not row:
+                raise ValueError("流程不存在")
+            current = json.loads(row["result"])
+            current_core = domain.core_digest(current)
+            current_version = int(current.get("version", 0))
+            current_revision = int(current.get("revision", 0))
+            if (
+                current_core != expected_core
+                or current_version != expected_version
+                or current_revision != expected_revision
+                or str(current.get("status", "")) != expected_status
+            ):
+                raise FlowConflictError("流程在确认后已被修订或发布，请刷新后重新演练并判断")
+
+            latest = self._latest_model_judgment_tx(conn, fid, current_core, current_version, current_revision)
+            if not latest:
+                raise FlowConflictError("发布时找不到当前流程的正式模型判断，请重新判断")
+            if not expected_run_id or latest["run_id"] != expected_run_id:
+                raise FlowConflictError("模型判断在确认后已变化，请刷新后重新确认")
+            if latest["verdict"] != expected_verdict:
+                raise FlowConflictError("模型判断结论在确认后已变化，请刷新后重新确认")
+            if latest["request_digest"] != str(expected_judgment.get("request_digest", "")):
+                raise FlowConflictError("模型判断请求绑定在确认后已变化，请刷新后重新确认")
+
+            if (
+                str(result.get("status", "")) != "published"
+                or int(result.get("revision", -1)) != 0
+                or new_version != current_version + 1
+            ):
+                raise FlowConflictError("发布结果与当前流程版本不一致，请重新演练并发布")
+            gate = result.get("publication_gate") or {}
+            if (
+                str(gate.get("run_id", "")) != latest["run_id"]
+                or str(gate.get("core_digest", "")) != current_core
+                or str(gate.get("request_digest", "")) != latest["request_digest"]
+            ):
+                raise FlowConflictError("发布门禁未绑定当前模型判断，请重新确认")
+
+            try:
+                cur = conn.execute(
+                    "UPDATE flows SET title=?,goal=?,owner=?,result=?,updated_at=? WHERE id=?",
+                    (
+                        result["title"],
+                        result["goal"],
+                        result.get("owner", ""),
+                        json.dumps(result, ensure_ascii=False),
+                        _now(),
+                        fid,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise FlowConflictError("发布目标已不存在")
+                conn.execute(
+                    "INSERT INTO flow_versions (id,flow_id,version,result,note,created_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (
+                        _id(),
+                        fid,
+                        new_version,
+                        json.dumps(result, ensure_ascii=False),
+                        note[:500],
+                        _now(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "UNIQUE constraint failed" in str(exc):
+                    raise FlowConflictError("该版本已被并发发布，请刷新查看最新版本") from exc
+                raise
+        return result
+
+    def _latest_model_judgment_tx(
+        self,
+        conn: sqlite3.Connection,
+        flow_id: str,
+        core_digest: str,
+        version: int,
+        revision: int,
+    ) -> dict[str, Any] | None:
+        rows = conn.execute(
+            "SELECT id,output,model,created_at FROM ai_runs"
+            " WHERE flow_id=? AND capability='judge' AND provider='byok'"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 100",
+            (flow_id,),
+        ).fetchall()
+        for row in rows:
+            output = json.loads(row["output"] or "{}")
+            meta = output.get("_meta") or {}
+            if (
+                str(meta.get("core_digest", "")) == core_digest
+                and int(meta.get("version", -1)) == version
+                and int(meta.get("revision", -1)) == revision
+            ):
+                return {
+                    "verdict": str(output.get("verdict", "")),
+                    "reason": str(output.get("reason", "")),
+                    "model": str(row["model"] or ""),
+                    "run_id": str(row["id"]),
+                    "request_digest": str(meta.get("request_digest", "")),
+                }
+        return None
 
     def get_version(self, vid: str) -> dict[str, Any] | None:
         with self._db() as conn:

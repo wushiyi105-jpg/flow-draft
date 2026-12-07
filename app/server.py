@@ -607,10 +607,16 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 model_review = latest_model_judgment(flow) if form.get("action") == "publish" else None
                 result = domain.act(flow, form.get("action", ""), form, model_review=model_review)
-                STORE.update_flow(flow["id"], result)
                 if form.get("action") == "publish":
-                    STORE.save_version(flow["id"], result["version"], result, form.get("note", ""))
+                    STORE.publish_flow(
+                        flow["id"],
+                        flow["result"],
+                        model_review or {},
+                        result,
+                        form.get("note", ""),
+                    )
                     return self._send(*_flash_redirect(f'/flow/{flow["id"]}', f'v{result["version"]} 已发布并保存快照', "success"))
+                STORE.update_flow(flow["id"], result)
                 return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "已更新", "success"))
             match = re.fullmatch(r"/flow/([a-f0-9]{12})/edit", path)
             if match:

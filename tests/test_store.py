@@ -443,6 +443,122 @@ class FlowDraftStoreTest(unittest.TestCase):
         self.assertEqual(self.store.get_pending(parent["id"], flow["id"])["status"], "completed")
         self.assertEqual(child["messages"], second_messages)
 
+    def _publish_fixture(self):
+        result = domain.create(payload())
+        observed = domain.act(
+            {"result": result},
+            "observe",
+            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+        )
+        observed["verification"]["model_supported"] = True
+        observed["verification"]["source"] = "model-observation"
+        flow = self.store.save_flow(payload(), observed)
+        judgment = self._save_judgment(flow["id"], flow["result"])
+        published = domain.act(
+            flow, "publish", {"confirm": "1", "note": "首发"}, model_review=judgment
+        )
+        return flow, judgment, published
+
+    def _save_judgment(self, flow_id, result, *, verdict="review", run_id=None):
+        meta = {
+            "core_digest": domain.core_digest(result),
+            "version": int(result.get("version", 0)),
+            "revision": int(result.get("revision", 0)),
+            "request_digest": "a" * 64,
+        }
+        run = self.store.save_run(
+            flow_id,
+            "judge",
+            {},
+            {"verdict": verdict, "reason": "合成模型判断", "_meta": meta},
+            provider="byok",
+            model="synthetic",
+        )
+        return {
+            "verdict": verdict,
+            "reason": "合成模型判断",
+            "model": "synthetic",
+            "run_id": run_id or run["id"],
+            "request_digest": meta["request_digest"],
+            "core_digest": meta["core_digest"],
+            "version": meta["version"],
+            "revision": meta["revision"],
+        }
+
+    def test_publish_flow_atomic_version_and_repeat_rejected(self):
+        flow, judgment, published = self._publish_fixture()
+        self.store.publish_flow(flow["id"], flow["result"], judgment, published, "首发")
+        current = self.store.get_flow(flow["id"])
+        self.assertEqual(current["result"]["status"], "published")
+        self.assertEqual(current["result"]["version"], 1)
+        self.assertEqual(len(self.store.list_versions(flow["id"])), 1)
+        with self.assertRaisesRegex(ValueError, "已发布"):
+            domain.act(
+                current, "publish", {"confirm": "1"}, model_review=judgment
+            )
+
+    def test_publish_flow_rejects_revision_after_confirmation(self):
+        flow, judgment, published = self._publish_fixture()
+        revised = dict(flow["result"])
+        revised["goal"] = "确认后并发修订"
+        revised["revision"] = 1
+        self.store.update_flow(flow["id"], revised)
+        with self.assertRaisesRegex(FlowConflictError, "修订"):
+            self.store.publish_flow(flow["id"], flow["result"], judgment, published)
+        self.assertEqual(self.store.get_flow(flow["id"])["result"]["goal"], "确认后并发修订")
+        self.assertEqual(self.store.list_versions(flow["id"]), [])
+
+    def test_publish_flow_rejects_newer_model_judgment(self):
+        flow, judgment, published = self._publish_fixture()
+        newer = self._save_judgment(flow["id"], flow["result"], verdict="review")
+        with self.assertRaisesRegex(FlowConflictError, "判断"):
+            self.store.publish_flow(flow["id"], flow["result"], judgment, published)
+        self.assertEqual(self.store.list_versions(flow["id"]), [])
+        self.assertNotEqual(newer["run_id"], judgment["run_id"])
+
+    def test_publish_flow_two_concurrent_publishes_only_one_commits(self):
+        flow, judgment, published = self._publish_fixture()
+        barrier = threading.Barrier(2)
+        outcomes = []
+        errors = []
+
+        def publish():
+            barrier.wait()
+            try:
+                self.store.publish_flow(flow["id"], flow["result"], judgment, published, "并发")
+                outcomes.append("ok")
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=publish) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(outcomes, ["ok"])
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], FlowConflictError)
+        self.assertEqual(len(self.store.list_versions(flow["id"])), 1)
+        self.assertEqual(self.store.get_flow(flow["id"])["result"]["version"], 1)
+
+    def test_publish_flow_write_interruption_rolls_back_both_writes(self):
+        flow, judgment, published = self._publish_fixture()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "CREATE TRIGGER synthetic_version_failure BEFORE INSERT ON flow_versions"
+                " BEGIN SELECT RAISE(ABORT,'synthetic write failure'); END"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.publish_flow(flow["id"], flow["result"], judgment, published, "中断")
+        current = self.store.get_flow(flow["id"])
+        self.assertEqual(current["result"]["status"], "draft")
+        self.assertEqual(current["result"]["version"], 0)
+        self.assertEqual(self.store.list_versions(flow["id"]), [])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("DROP TRIGGER synthetic_version_failure")
+        self.store.publish_flow(flow["id"], flow["result"], judgment, published, "恢复")
+        self.assertEqual(len(self.store.list_versions(flow["id"])), 1)
+
     def test_legacy_records_migrate_to_flows(self):
         legacy = Store(Path(self.tmp.name) / "legacy.db")
         payload_data = {"title": "旧流程", "goal": "旧目标", "steps": "a\nb | a"}

@@ -2,7 +2,7 @@
 
 Turn a customer-refund approval goal into a dependency-aware, versioned workflow that can be simulated before publishing.
 
-`0.5.0` makes a model observation plus a model judgment mandatory for formal publication. The default first run requires a configured BYOK model; local rules are explicitly labelled drafts and cannot publish. It does not connect to a real refund or payment system, and rule output is never presented as model output.
+`0.5.1` makes a model observation plus a model judgment mandatory for formal publication, and rechecks the confirmed snapshot while updating the flow and writing the version in one transaction. The default first run requires a configured BYOK model; local rules are explicitly labelled drafts and cannot publish. It does not connect to a real refund or payment system, and rule output is never presented as model output.
 
 ## What it does
 
