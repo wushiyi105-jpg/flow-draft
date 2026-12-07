@@ -13,9 +13,9 @@
 - 证据：观察状态由本机按授权版本重算，模型只提供 `model_claim`；发布要求模型观察证据 + 绑定核心摘要的模型判断
 - 测试：领域、存储、AI 单步/循环、逐请求确认、篡改摘要、并发/取消/配置变化、跨日预算、合成 HTTP
 - CI：`lint`、`test (3.10)`、`test (3.12)`、`wheel`、`model-core-evidence`、`ui-evidence`；JUnit、wheel、模型证据、UI 可下载
-- 同 SHA 证据：`e5a313e2dfd6035d92ddd0f670dc96849b1a4500` / run `47671148871`，5 job success；3.10/3.12 各 78 测试 0 失败；UI 24 项（22 图 + 2 导出）
-- 关键 artifact：`junit-3.10` `15996313530`、`junit-3.12` `15997210468`、`flow-draft-wheel` `15995964641`、`ui-evidence` `15996806778`
-- JUnit：3.10 16,797 bytes SHA-256 `6bc8c3b5c6680d36a7faf5daac1a0c8b81b8678de8749596ca720d7411faf714`；3.12 16,820 bytes SHA-256 `88212e10983b8b20a87635f5728d2d84d8e6d9b83b9226e723452fe0b8248388`
+- 同 SHA 证据：`2bf58c95cf40798978dbb4bcfca152295f74537a` / run `47924237013`，6 job success；3.10/3.12 各 83 测试 0 失败；UI 24 项（22 图 + 2 导出）
+- 关键 artifact：`junit-3.10` `16106721284`、`junit-3.12` `16107320375`、`flow-draft-wheel` `16106331788`、`model-core-evidence` `16107115896`、`ui-evidence` `16107396471`
+- JUnit：3.10 2,954 bytes SHA-256 `a3749df49ecb330330e7d40d546c64acb8de4e2d80287472994b0c3f94c3de8f`；3.12 2,935 bytes SHA-256 `d165e46f7f04465599f46e02f977c3c58f0a74996bb125202f435382ea86066c`
 - 键盘证据：`18-keyboard-new-title-1280.png`、`19-keyboard-publish-1280.png`、`20-keyboard-export-390.png`、`21-keyboard-confirm-1280.png`；焦点均 `:focus-visible=true`，outline `solid 2px/3px`
 - 说明：0.5.0 只覆盖退款审批流程切片；真实系统、真实模型、真机、读屏与完整 WCAG 未验证
 
