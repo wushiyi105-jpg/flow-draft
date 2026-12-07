@@ -343,7 +343,7 @@ class FlowDraftServerTest(unittest.TestCase):
         next_id = self.next_pending_id(headers)
         self.assertIsNotNone(next_id)
         headers = self.confirm(flow_id, next_id)
-        self.assertIn("非法", self.follow(headers))
+        self.assertIn("不合法", self.follow(headers))
         kinds = {(run["capability"], run["provider"]) for run in server.STORE.list_runs(flow_id)}
         self.assertIn(("judge", "local-draft"), kinds)
         ModelStub.judge_variant = "review"

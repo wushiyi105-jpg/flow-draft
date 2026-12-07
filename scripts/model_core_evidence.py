@@ -286,7 +286,13 @@ def main() -> None:
             # 5. Upstream failure never overwrites evidence or fakes a publication.
             flow4 = create_demo(port)
             StubModel.variant = "review"
-            observe_and_judge(port, flow4)
+            result4 = server.STORE.get_flow(flow4)["result"]
+            prepare_and_confirm(
+                port,
+                flow4,
+                "observe",
+                {"output": "\n".join(f"PASS {name}" for name in result4["order"])},
+            )
             evidence_before = server.STORE.get_flow(flow4)["result"]["verification"]
             StubModel.variant = "fail"
             status, headers, _ = request(port, "POST", f"/flow/{flow4}/prepare/judge", {})
