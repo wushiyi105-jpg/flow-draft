@@ -229,11 +229,11 @@ class Store:
 
     def _settings_from_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
         defaults: dict[str, Any] = {
-            "provider_mode": "local-simulation",
-            "model_name": "flow-draft-local",
+            "provider_mode": "byok",
+            "model_name": "",
             "base_url": "",
             "key_hint": "",
-            "note": "默认使用本地确定性能力，不调用外部模型。",
+            "note": "默认要求配置 BYOK 模型；未配置时模型任务与正式发布不可用，本地规则只作明确标注的草稿。",
             "timeout_seconds": 20,
             "max_output_tokens": 600,
             "daily_run_limit": 20,
@@ -766,7 +766,12 @@ class Store:
         fallback: dict[str, Any],
         verification: dict[str, Any] | None = None,
     ) -> bool:
-        """Mark failure and optionally write a local fallback, guarded by the same snapshot."""
+        """Mark failure and write a labelled local draft, never formal evidence.
+
+        ``verification`` is accepted for backwards-compatible callers but is
+        ignored: a failed model observation must not overwrite authoritative
+        evidence with a local parse.
+        """
         rid = _id()
         now = _now()
         with self._db() as conn:
@@ -795,7 +800,7 @@ class Store:
                     capability,
                     json.dumps(payload, ensure_ascii=False),
                     json.dumps(fallback, ensure_ascii=False),
-                    "local-fallback",
+                    "local-draft",
                     "",
                     0,
                     0,
@@ -803,12 +808,6 @@ class Store:
                     now,
                 ),
             )
-            if verification is not None:
-                current["verification"] = verification
-                conn.execute(
-                    "UPDATE flows SET result=?, updated_at=? WHERE id=?",
-                    (json.dumps(current, ensure_ascii=False), now, flow_id),
-                )
             conn.commit()
             return True
 

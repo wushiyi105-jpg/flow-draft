@@ -9,7 +9,7 @@ from typing import Any
 TITLE = "Flow Draft"
 TAGLINE = "把退款审批目标拆成可追溯的版本化流程，在发布前做拓扑、风险与演练校验。"
 KIND = "refund_workflow"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 CAPABILITIES = [
     {"key": "judge", "label": "判断", "hint": "判断流程是否可以进入发布评审"},
     {"key": "explain", "label": "解释", "hint": "解释关键路径、瓶颈和风险来源"},
@@ -41,6 +41,44 @@ def digest(value: Any) -> str:
     """Stable SHA-256 for snapshots and send payloads (no secret material)."""
     canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def core_digest(result: dict[str, Any]) -> str:
+    """Digest of the business-defining fields a model judgment must bind.
+
+    Runtime timestamps and transient prose are excluded so a fresh judgment is
+    not invalidated by a harmless re-render, while any node, version, revision,
+    goal, amount or verification change invalidates it.
+    """
+    verification = result.get("verification", {})
+    projection = {
+        "title": result.get("title", ""),
+        "goal": result.get("goal", ""),
+        "owner": result.get("owner", ""),
+        "refund_ceiling": result.get("refund_ceiling", 0),
+        "version": int(result.get("version", 0)),
+        "revision": int(result.get("revision", 0)),
+        "status": result.get("status", ""),
+        "nodes": [
+            {
+                "name": node.get("name", ""),
+                "role": node.get("role", ""),
+                "depends_on": list(node.get("depends_on", [])),
+                "sla_minutes": int(node.get("sla_minutes", 0)),
+                "kind": node.get("kind", ""),
+            }
+            for node in result.get("nodes", [])
+        ],
+        "order": list(result.get("order", [])),
+        "verification": {
+            "status": verification.get("status", ""),
+            "order": list(verification.get("order", [])),
+            "flow_version": int(verification.get("flow_version", -1)),
+            "flow_revision": int(verification.get("flow_revision", -1)),
+            "model_supported": bool(verification.get("model_supported", False)),
+        },
+    }
+    return digest(projection)
 
 
 def _parse_int(raw: Any, label: str, default: int, low: int, high: int) -> int:
@@ -384,11 +422,20 @@ def observe(result: dict[str, Any], output: str) -> dict[str, Any]:
         "flow_revision": int(result.get("revision", 0)),
         "observed_at": _now(),
         "parser": "deterministic-local",
+        "source": "deterministic-local-draft",
+        "model_supported": False,
     }
 
 
-def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, Any]:
+def act(
+    record: dict[str, Any],
+    action: str,
+    form: dict[str, Any],
+    *,
+    model_review: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     result = {**record["result"]}
+    business_digest = core_digest(result)
     result["updated_at"] = _now()
     if action == "publish":
         if str(form.get("confirm", "")) not in {"1", "true", "on", "yes"}:
@@ -398,12 +445,33 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
         verification = result.get("verification", {})
         if verification.get("status") != "passed":
             raise ValueError("演练证据未完整通过，不能发布")
+        if not verification.get("model_supported"):
+            raise ValueError("正式发布只接受经模型观察流程产生的证据；本地规则证据仅为草稿")
         if verification.get("order") != result.get("order"):
             raise ValueError("演练证据与当前节点顺序不一致，请重新观察")
         if int(verification.get("flow_version", -1)) != int(result.get("version", 0)):
             raise ValueError("演练证据属于旧版本，请重新观察")
         if int(verification.get("flow_revision", -1)) != int(result.get("revision", 0)):
             raise ValueError("演练证据属于旧修订，请重新观察")
+        if not model_review:
+            raise ValueError("发布前必须有当前流程的模型判断；请先运行「判断」能力")
+        if str(model_review.get("verdict", "")) not in {"ready", "review"}:
+            raise ValueError("模型判断为阻断或非法，不能发布")
+        if str(model_review.get("core_digest", "")) != business_digest:
+            raise ValueError("模型判断绑定的是旧流程摘要，请重新判断")
+        if int(model_review.get("version", -1)) != int(result.get("version", 0)):
+            raise ValueError("模型判断属于旧版本，请重新判断")
+        if int(model_review.get("revision", -1)) != int(result.get("revision", 0)):
+            raise ValueError("模型判断属于旧修订，请重新判断")
+        result["publication_gate"] = {
+            "provider": "model",
+            "verdict": str(model_review["verdict"]),
+            "reason": str(model_review.get("reason", ""))[:500],
+            "model": str(model_review.get("model", ""))[:120],
+            "run_id": str(model_review.get("run_id", ""))[:32],
+            "request_digest": str(model_review.get("request_digest", ""))[:64],
+            "core_digest": business_digest,
+        }
         result["version"] = int(result.get("version", 0)) + 1
         result["status"] = "published"
         result["revision"] = 0
@@ -423,6 +491,7 @@ def act(record: dict[str, Any], action: str, form: dict[str, Any]) -> dict[str, 
         result["verification"] = observe(result, output)
         result["simulation"] = simulate(result)
         result["simulated_at"] = _now()
+        result["verification"]["notice"] = "本地确定性草稿证据，不能单独用于正式发布"
         result["summary"] = f"{result['title']}: 演练证据 {result['verification']['status']}"
         return result
     if action == "archive":

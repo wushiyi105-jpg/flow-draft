@@ -1,6 +1,6 @@
 # 架构与数据流
 
-`0.4.1` 是单进程、SQLite 持久化的本地工作台。领域、用例、端口和适配器已经拆到独立模块：`app/ports.py` 定义协议，`app/adapters/sqlite_store.py` 实现 SQLite 适配器，`app/store.py` 只保留兼容导入。
+`0.5.0` 是单进程、SQLite 持久化的本地工作台。模型通过只读工具参与判断和观察，正式发布由模型判断 + 模型观察双门禁控制。领域、用例、端口和适配器已经拆到独立模块：`app/ports.py` 定义协议，`app/adapters/sqlite_store.py` 实现 SQLite 适配器，`app/store.py` 只保留兼容导入。
 
 ## 分层对照
 

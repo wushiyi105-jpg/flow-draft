@@ -97,6 +97,7 @@ def messages_for(
             "每次只返回一步：先调用一个登记工具，读取真实观察后再决定下一步。",
             f"最多 {max_steps} 步；finish 前至少调用一次登记工具。",
             "observe 必须先调用 read_validation_output；模型不能创造 PASS/FAIL 证据。",
+            "正式发布要求当前版本的模型观察证据和模型判断；本地规则结果只是草稿。",
             "不得请求 shell、文件写入、网络或任何有副作用的工具。",
         ],
     }
@@ -151,9 +152,26 @@ def request_for(settings: dict[str, Any], messages: list[dict[str, str]]) -> dic
 
 
 def run_local(store: Any, flow: dict[str, Any], capability: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Explicit local-rule draft. It is never a formal model result or publish gate."""
     output = domain.capability(flow["result"], capability, payload)
-    store.save_run(flow["id"], capability, payload or {}, output, provider="local")
+    output["_meta"] = {
+        "provider": "local-draft",
+        "draft": True,
+        "formal": False,
+        "notice": "本地确定性规则草稿，不调用模型，不作为正式发布依据",
+    }
+    output["draft"] = True
+    store.save_run(flow["id"], capability, payload or {}, output, provider="local-draft")
     return output
+
+
+def model_ready(settings: dict[str, Any]) -> bool:
+    return bool(
+        settings.get("provider_mode") == "byok"
+        and str(settings.get("base_url", "")).strip()
+        and str(settings.get("model_name", "")).strip() not in {"", "flow-draft-local"}
+        and settings.get("has_api_key")
+    )
 
 
 def _extract_json(content: str) -> dict[str, Any]:

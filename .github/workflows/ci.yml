@@ -68,6 +68,25 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  model-core-evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - name: Sync locked dependencies
+        run: uv sync --locked
+      - name: Synthesize model gate evidence over HTTP
+        run: uv run python scripts/model_core_evidence.py --out artifacts/model-core-evidence --commit "$GITHUB_SHA"
+      - name: Upload model gate evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-core-evidence
+          path: artifacts/model-core-evidence
+          if-no-files-found: error
+
   ui-evidence:
     runs-on: ubuntu-latest
     steps:

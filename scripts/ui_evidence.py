@@ -43,19 +43,34 @@ class EvidenceModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
+        prompt = json.dumps(body, ensure_ascii=False)
+        judge = "ready|review|blocked" in prompt
+        observe = "read_validation_output" in prompt
         initial = len(body.get("messages", [])) == 2
         if initial:
             content = {
                 "action": "tool",
-                "tool": "read_validation_output",
+                "tool": "read_checks" if judge else ("read_validation_output" if observe else "read_flow"),
                 "arguments": {},
-                "reason": "先读取用户授权的演练文本",
+                "reason": "先读取用户授权的只读快照",
             }
-        else:
+        elif judge:
+            content = {
+                "action": "finish",
+                "result": {"verdict": "review", "reason": "合成端点只给候选判断，不覆盖本机规则", "evidence": ["合成证据"]},
+                "reason": "快照已经读取，交回本机规则治理",
+            }
+        elif observe:
             content = {
                 "action": "finish",
                 "result": {"notes": ["合成端点只解释候选，不提供证据状态"]},
                 "reason": "文本已经读取，交回本机重算",
+            }
+        else:
+            content = {
+                "action": "finish",
+                "result": {"summary": "合成端点候选解释", "notes": ["需人工复核"]},
+                "reason": "快照已经读取",
             }
         self._json(
             200,
@@ -97,8 +112,48 @@ def pending_from(headers: dict[str, str]) -> str:
     return match.group(1)
 
 
-def mobile_main_flow(page, base: str, out: Path, manifest: list[dict]) -> tuple[str, dict]:
-    """Exercise create -> simulate -> observe -> publish -> export at 390px."""
+def configure_byok(port: int, model_url: str) -> None:
+    status, _, _ = post(
+        port,
+        "/settings",
+        {
+            "provider_mode": "byok",
+            "base_url": model_url,
+            "model_name": "evidence-synthetic",
+            "api_key": "sk-evidence-only-9999",
+            "timeout_seconds": "5",
+            "max_output_tokens": "600",
+            "daily_run_limit": "30",
+            "note": "UI 证据使用合成端点",
+        },
+    )
+    assert status == 303, status
+
+
+def confirm_all(port: int, flow_id: str, pending_id: str) -> None:
+    for _ in range(8):
+        status, headers, _ = post(port, f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        assert status == 303, status
+        try:
+            pending_id = pending_from(headers)
+        except AssertionError:
+            return
+    raise AssertionError("model tool loop exceeded UI evidence bound")
+
+
+def model_gate(port: int, flow_id: str) -> None:
+    result = server.STORE.get_flow(flow_id)["result"]
+    all_pass = "\n".join(f"PASS {name}" for name in result["order"])
+    status, headers, _ = post(port, f"/flow/{flow_id}/prepare/observe", {"output": all_pass})
+    assert status == 303, status
+    confirm_all(port, flow_id, pending_from(headers))
+    status, headers, _ = post(port, f"/flow/{flow_id}/prepare/judge", {})
+    assert status == 303, status
+    confirm_all(port, flow_id, pending_from(headers))
+
+
+def mobile_main_flow(page, base: str, out: Path, manifest: list[dict], port: int) -> tuple[str, dict]:
+    """Exercise create -> model observe/judge -> publish -> export at 390px."""
     page.set_viewport_size({"width": 390, "height": 900})
     page.goto(base + "/new", wait_until="networkidle")
     capture(page, base, "/new", "14-mobile-new-390.png", out, 390, 900, manifest)
@@ -113,14 +168,8 @@ def mobile_main_flow(page, base: str, out: Path, manifest: list[dict]) -> tuple[
     flow = server.STORE.get_flow(flow_id)
     if not flow:
         raise AssertionError("mobile flow missing from store")
-    all_pass = "\n".join(f"PASS {name}" for name in flow["result"]["order"])
-    page.get_by_role("button", name="生成演练顺序").click()
-    page.wait_for_load_state("networkidle")
-    page.locator('form[action$="/act"] textarea[name="output"]').fill(all_pass)
-    page.get_by_role("button", name="保存证据").click()
-    page.wait_for_load_state("networkidle")
-    if "passed" not in page.locator("body").inner_text():
-        raise AssertionError("mobile observe did not reach passed")
+    model_gate(port, flow_id)
+    page.reload(wait_until="networkidle")
     capture(page, base, f"/flow/{flow_id}", "15-mobile-observe-390.png", out, 390, 900, manifest)
     page.locator('input[name="note"]').fill("390 宽移动端证据")
     page.locator('input[name="confirm"]').check()
@@ -233,15 +282,10 @@ def keyboard_main_flow(page, base: str, out: Path, manifest: list, port: int) ->
     if not match:
         raise AssertionError(f"keyboard flow did not open: {page.url}")
     flow_id = match.group(1)
-    flow = server.STORE.get_flow(flow_id)
-    if not flow:
+    if not server.STORE.get_flow(flow_id):
         raise AssertionError("keyboard flow missing from store")
 
-    result = flow["result"]
-    post(port, f"/flow/{flow_id}/act", {"action": "simulate"})
-    all_pass = "\n".join(f"PASS {name}" for name in result["order"])
-    post(port, f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
-
+    model_gate(port, flow_id)
     page.goto(base + f"/flow/{flow_id}", wait_until="networkidle")
     tab_to(page, lambda info: info["name"] == "note")
     page.keyboard.type("键盘发布证据")
@@ -394,29 +438,14 @@ def main() -> None:
             flow_id = headers["Location"].split("/flow/")[1].split("?")[0][:12]
             assert len(flow_id) == 12, flow_id
             result = server.STORE.get_flow(flow_id)["result"]
-            post(port, f"/flow/{flow_id}/act", {"action": "simulate"})
             all_pass = "\n".join(f"PASS {name}" for name in result["order"])
-            post(port, f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
+            configure_byok(port, model_url)
+            model_gate(port, flow_id)
             status, _, _ = post(port, f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1", "note": "浏览器证据"})
             assert status == 303, status
             versions = server.STORE.list_versions(flow_id)
             assert versions, "expected a published version"
             version_id = versions[0]["id"]
-            status, _, _ = post(
-                port,
-                "/settings",
-                {
-                    "provider_mode": "byok",
-                    "base_url": model_url,
-                    "model_name": "evidence-synthetic",
-                    "api_key": "sk-evidence-only-9999",
-                    "timeout_seconds": "5",
-                    "max_output_tokens": "600",
-                    "daily_run_limit": "10",
-                    "note": "仅本地合成端点，不连接真实模型",
-                },
-            )
-            assert status == 303, status
             status, headers, _ = post(port, f"/flow/{flow_id}/prepare/judge", {})
             assert status == 303, status
             pending_location = headers["Location"]
@@ -439,7 +468,7 @@ def main() -> None:
                 capture(page, base, f"/flow/{flow_id}/version/{version_id}", "09-version-1280.png", out, 1280, 900, manifest)
                 capture(page, base, "/help", "10-help-390.png", out, 390, 900, manifest)
                 capture(page, base, pending_location, "11-send-confirmation-390.png", out, 390, 900, manifest)
-                mobile_flow_id, mobile_meta = mobile_main_flow(page, base, out, manifest)
+                mobile_flow_id, mobile_meta = mobile_main_flow(page, base, out, manifest, port)
                 keyboard_meta = keyboard_main_flow(page, base, out, manifest, port)
                 keyboard_confirm = keyboard_confirmation_focus(page, base, pending_location, out, manifest)
                 page.goto(base + pending_location, wait_until="networkidle")
@@ -464,6 +493,7 @@ def main() -> None:
             post(port, f"/flow/{flow_id}/pending/{pending_id}/cancel", {})
             pending_id = ""
             observe_text = all_pass + "\nTAIL-OBSERVE-MUST-BE-VISIBLE"
+            before_tail = EvidenceModel.calls
             status, headers, _ = post(port, f"/flow/{flow_id}/prepare/observe", {"output": observe_text})
             assert status == 303, status
             observe_pending_id = pending_from(headers)
@@ -471,7 +501,7 @@ def main() -> None:
             assert status == 303, status
             continuation_id = pending_from(headers)
             continuation_location = f"/flow/{flow_id}?pending={continuation_id}"
-            assert EvidenceModel.calls == 1, EvidenceModel.calls
+            assert EvidenceModel.calls - before_tail == 1, EvidenceModel.calls - before_tail
 
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
@@ -513,7 +543,7 @@ def main() -> None:
 
             status, _, _ = post(port, f"/flow/{flow_id}/pending/{continuation_id}/confirm", {})
             assert status == 303, status
-            assert EvidenceModel.calls == 2, EvidenceModel.calls
+            assert EvidenceModel.calls - before_tail == 2, EvidenceModel.calls - before_tail
             flow_after = server.STORE.get_flow(flow_id)
             assert flow_after["result"]["verification"]["status"] == "passed"
             run = server.STORE.list_runs(flow_id)[0]

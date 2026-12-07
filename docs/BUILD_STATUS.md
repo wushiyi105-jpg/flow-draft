@@ -1,6 +1,6 @@
 # 构建状态
 
-- 版本：`0.4.1`
+- 版本：`0.5.0`
 - 分支：`codex/initial-build`
 - 入口：`uv run python -m app.cli serve --port 8080`
 - 依赖：`uv.lock`；CI `uv sync --locked`
@@ -8,16 +8,16 @@
 - 迁移：`app/migrations.py` 版本化迁移，`LATEST=4`；`0004` 增加 `attempted_at` 发送授权账本
 - 端口/适配器：`app/ports.py` 协议；`app/adapters/sqlite_store.py` SQLite 适配器；`app/store.py` 兼容导入
 - UI：工作台、新建、流程详情、版本快照、设置、帮助、404；每次 BYOK 请求展示完整消息、完整工具返回和三个摘要
-- 能力：判断、解释、生成、观察；本地规则和 BYOK 两种运行方式
+- 能力：判断、解释、生成、观察；默认 BYOK，本地规则只作 `local-draft` 草稿
 - 模型：BYOK 最多 3 步只读工具，逐请求确认；轨迹记录输入摘要、工具、观察、决策和终止原因
-- 证据：观察状态由本机按授权版本重算，模型只提供 `model_claim`；发布要求完整 `passed`
+- 证据：观察状态由本机按授权版本重算，模型只提供 `model_claim`；发布要求模型观察证据 + 绑定核心摘要的模型判断
 - 测试：领域、存储、AI 单步/循环、逐请求确认、篡改摘要、并发/取消/配置变化、跨日预算、合成 HTTP
-- CI：`lint`、`test (3.10)`、`test (3.12)`、`wheel`、`ui-evidence`；JUnit、wheel、UI 可下载
+- CI：`lint`、`test (3.10)`、`test (3.12)`、`wheel`、`model-core-evidence`、`ui-evidence`；JUnit、wheel、模型证据、UI 可下载
 - 同 SHA 证据：`e5a313e2dfd6035d92ddd0f670dc96849b1a4500` / run `47671148871`，5 job success；3.10/3.12 各 78 测试 0 失败；UI 24 项（22 图 + 2 导出）
 - 关键 artifact：`junit-3.10` `15996313530`、`junit-3.12` `15997210468`、`flow-draft-wheel` `15995964641`、`ui-evidence` `15996806778`
 - JUnit：3.10 16,797 bytes SHA-256 `6bc8c3b5c6680d36a7faf5daac1a0c8b81b8678de8749596ca720d7411faf714`；3.12 16,820 bytes SHA-256 `88212e10983b8b20a87635f5728d2d84d8e6d9b83b9226e723452fe0b8248388`
 - 键盘证据：`18-keyboard-new-title-1280.png`、`19-keyboard-publish-1280.png`、`20-keyboard-export-390.png`、`21-keyboard-confirm-1280.png`；焦点均 `:focus-visible=true`，outline `solid 2px/3px`
-- 说明：0.4.1 只覆盖退款审批流程切片；真实系统、真实模型、真机、读屏与完整 WCAG 未验证
+- 说明：0.5.0 只覆盖退款审批流程切片；真实系统、真实模型、真机、读屏与完整 WCAG 未验证
 
 ## 未覆盖
 

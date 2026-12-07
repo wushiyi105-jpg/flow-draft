@@ -21,6 +21,7 @@ class ModelStub(BaseHTTPRequestHandler):
     probes: ClassVar[int] = 0
     delay: ClassVar[float] = 0.0
     fail: ClassVar[bool] = False
+    judge_variant: ClassVar[str] = "review"
     hold: ClassVar[threading.Event | None] = None
     entered: ClassVar[threading.Event | None] = None
 
@@ -65,7 +66,15 @@ class ModelStub(BaseHTTPRequestHandler):
             )
         else:
             results = {
-                "judge": {"verdict": "review", "reason": "合成端点判断", "evidence": ["合成证据"]},
+                "judge": (
+                    {"verdict": "ok", "reason": "非法枚举", "evidence": []}
+                    if type(self).judge_variant == "invalid"
+                    else {
+                        "verdict": type(self).judge_variant,
+                        "reason": "合成端点判断",
+                        "evidence": ["合成证据"],
+                    }
+                ),
                 "explain": {
                     "narrative": "合成解释",
                     "bottleneck": "主管审批",
@@ -125,6 +134,7 @@ class FlowDraftServerTest(unittest.TestCase):
         ModelStub.probes = 0
         ModelStub.delay = 0.0
         ModelStub.fail = False
+        ModelStub.judge_variant = "review"
         ModelStub.hold = None
         ModelStub.entered = None
 
@@ -194,6 +204,20 @@ class FlowDraftServerTest(unittest.TestCase):
         match = re.search(r"pending=([a-f0-9]{12})", headers.get("Location", ""))
         return match.group(1) if match else None
 
+    def confirm_capability(self, flow_id, capability="judge", **data):
+        _, pending_id = self.prepare(flow_id, capability, **data)
+        for _ in range(ai.MAX_MODEL_STEPS):
+            headers = self.confirm(flow_id, pending_id)
+            next_id = self.next_pending_id(headers)
+            if not next_id:
+                return headers
+            pending_id = next_id
+        self.fail("模型工具循环超过测试预期步数")
+
+    def model_gate(self, flow_id):
+        self.confirm_capability(flow_id, "observe", output=self.flow_pass_text(flow_id))
+        self.confirm_capability(flow_id, "judge")
+
     def flow_pass_text(self, flow_id):
         flow = server.STORE.get_flow(flow_id)
         return "\n".join(f"PASS {name}" for name in flow["result"]["order"])
@@ -215,9 +239,15 @@ class FlowDraftServerTest(unittest.TestCase):
         status, _, text = self.request("GET", f"/flow/{flow_id}")
         self.assertEqual(status, 200)
         self.assertIn("客户退款审批", text)
+        self.assertIn("模型未配置，不能发布", text)
+        self.byok_settings()
+        self.model_gate(flow_id)
         status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1", "note": "首发"})
         self.assertEqual(status, 303)
         self.assertEqual(len(server.STORE.list_versions(flow_id)), 1)
+        gate = server.STORE.get_flow(flow_id)["result"]["publication_gate"]
+        self.assertEqual(gate["provider"], "model")
+        self.assertEqual(gate["verdict"], "review")
         status, _, text = self.request("GET", f"/flow/{flow_id}")
         self.assertIn("已发布", text)
         status, _, export = self.request("GET", f"/flow/{flow_id}/export")
@@ -226,9 +256,12 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertNotIn("sk-test", export)
         status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(status, 303)
+        self.assertEqual(len(server.STORE.list_versions(flow_id)), 1)
 
     def test_revise_then_publish_new_version(self):
         flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="20")
+        self.model_gate(flow_id)
         self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         payload = {
             "title": "客户退款审批",
@@ -245,24 +278,95 @@ class FlowDraftServerTest(unittest.TestCase):
         status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(status, 303)
         self.assertEqual(len(server.STORE.list_versions(flow_id)), 1)
-        self.request(
-            "POST",
-            f"/flow/{flow_id}/act",
-            {"action": "observe", "output": self.flow_pass_text(flow_id)},
-        )
+        self.model_gate(flow_id)
         self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
         self.assertEqual(len(server.STORE.list_versions(flow_id)), 2)
 
-    def test_local_capability_and_observe_updates_evidence(self):
+    def test_local_capability_is_draft_and_cannot_publish(self):
         flow_id = self.create_demo()
         status, _, _ = self.request("POST", f"/flow/{flow_id}/cap/judge", {})
         self.assertEqual(status, 303)
         runs = server.STORE.list_runs(flow_id)
-        self.assertEqual(runs[0]["provider"], "local")
+        self.assertEqual(runs[0]["provider"], "local-draft")
+        self.assertTrue(runs[0]["output"]["draft"])
         all_pass = self.flow_pass_text(flow_id)
-        status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "observe", "output": all_pass})
         self.assertEqual(status, 303)
-        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "passed")
+        self.assertIn("模型", self.follow(headers))
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["verification"]["status"], "unverified")
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertIn("模型", self.follow(headers))
+        self.assertEqual(server.STORE.list_versions(flow_id), [])
+
+    def test_default_model_unavailable_prepare_is_blocked(self):
+        flow_id = self.create_demo()
+        status, _, text = self.request("GET", f"/flow/{flow_id}")
+        self.assertEqual(status, 200)
+        self.assertIn("模型任务不可用，等待配置", text)
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/prepare/judge", {})
+        self.assertEqual(status, 303)
+        self.assertIn("模型任务不可用", self.follow(headers))
+        self.assertEqual(ModelStub.requests, [])
+        self.assertEqual(server.STORE.list_runs(flow_id), [])
+
+    def test_two_valid_judgments_change_publish_outcome(self):
+        first = self.create_demo()
+        second = self.create_demo()
+        self.byok_settings(daily_run_limit="20")
+        self.confirm_capability(first, "observe", output=self.flow_pass_text(first))
+        ModelStub.judge_variant = "review"
+        self.confirm_capability(first, "judge")
+        self.confirm_capability(second, "observe", output=self.flow_pass_text(second))
+        ModelStub.judge_variant = "blocked"
+        self.confirm_capability(second, "judge")
+        status, _, _ = self.request("POST", f"/flow/{first}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertEqual(server.STORE.get_flow(first)["result"]["status"], "published")
+        status, headers, _ = self.request("POST", f"/flow/{second}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertIn("阻断", self.follow(headers))
+        self.assertEqual(server.STORE.get_flow(second)["result"]["status"], "draft")
+        self.assertEqual(server.STORE.list_versions(second), [])
+
+    def test_invalid_judgment_rejected_and_retry_succeeds(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="20")
+        self.confirm_capability(flow_id, "observe", output=self.flow_pass_text(flow_id))
+        ModelStub.judge_variant = "invalid"
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/prepare/judge", {})
+        self.assertEqual(status, 303)
+        pending_id = self.next_pending_id(headers)
+        self.assertIsNotNone(pending_id)
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        self.assertEqual(status, 303)
+        self.assertIn("非法", self.follow(headers))
+        kinds = {(run["capability"], run["provider"]) for run in server.STORE.list_runs(flow_id)}
+        self.assertIn(("judge", "local-draft"), kinds)
+        ModelStub.judge_variant = "review"
+        self.confirm_capability(flow_id, "judge")
+        status, _, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertEqual(server.STORE.get_flow(flow_id)["result"]["status"], "published")
+
+    def test_judge_failure_keeps_observation_and_blocks_publish(self):
+        flow_id = self.create_demo()
+        self.byok_settings(daily_run_limit="20")
+        self.confirm_capability(flow_id, "observe", output=self.flow_pass_text(flow_id))
+        ModelStub.fail = True
+        _, pending_id = self.prepare(flow_id, "judge")
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
+        self.assertEqual(status, 303)
+        self.assertIn("不能发布", self.follow(headers))
+        verification = server.STORE.get_flow(flow_id)["result"]["verification"]
+        self.assertEqual(verification["status"], "passed")
+        self.assertTrue(verification["model_supported"])
+        runs = server.STORE.list_runs(flow_id)
+        self.assertTrue(any(run["provider"] == "local-draft" for run in runs))
+        status, headers, _ = self.request("POST", f"/flow/{flow_id}/act", {"action": "publish", "confirm": "1"})
+        self.assertEqual(status, 303)
+        self.assertIn("模型判断", self.follow(headers))
+        self.assertEqual(server.STORE.list_versions(flow_id), [])
 
     def test_byok_prepare_has_no_request_until_confirmed(self):
         flow_id = self.create_demo()
@@ -388,9 +492,10 @@ class FlowDraftServerTest(unittest.TestCase):
         _, pending_id = self.prepare(flow_id)
         status, headers, _ = self.request("POST", f"/flow/{flow_id}/pending/{pending_id}/confirm", {})
         self.assertEqual(status, 303)
-        self.assertIn("回退", self.follow(headers))
+        self.assertIn("草稿", self.follow(headers))
+        self.assertIn("不能发布", self.follow(headers))
         self.assertEqual(len(ModelStub.requests), 1)
-        self.assertEqual(server.STORE.list_runs(flow_id)[0]["provider"], "local-fallback")
+        self.assertEqual(server.STORE.list_runs(flow_id)[0]["provider"], "local-draft")
 
     def test_daily_budget_blocks_second_prepare(self):
         flow_id = self.create_demo()
@@ -562,6 +667,8 @@ class FlowDraftServerTest(unittest.TestCase):
         self.assertEqual(verification["status"], "passed")
         self.assertEqual(verification["missing"], [])
         self.assertEqual(verification["conflicts"], [])
+        self.assertTrue(verification["model_supported"])
+        self.assertEqual(verification["source"], "model-observation")
 
     def test_concurrent_confirm_only_one_request(self):
         flow_id = self.create_demo()

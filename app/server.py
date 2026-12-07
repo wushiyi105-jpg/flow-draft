@@ -59,7 +59,7 @@ def nav(active: str, settings: dict[str, Any]) -> str:
         f'<a class="{"active" if key == active else ""}" href="{href}">{label}</a>'
         for key, href, label in links
     )
-    mode = "BYOK 模型" if settings.get("provider_mode") == "byok" else "本地模拟"
+    mode = "BYOK 模型" if settings.get("provider_mode") == "byok" else "本地草稿"
     return f'''<header class="topbar"><a class="brand" href="/">Flow Draft <small>v{esc(domain.VERSION)}</small></a>
 <nav>{items}</nav><span class="mode">{esc(mode)}</span></header>'''
 
@@ -104,6 +104,47 @@ details{{margin-top:12px}} summary{{cursor:pointer;font-weight:650;color:var(--b
 </style></head><body>{nav(active, settings)}<main class="wrap">{body}</main></body></html>'''
 
 
+def model_notice(settings: dict[str, Any]) -> str:
+    if ai.model_ready(settings):
+        return ""
+    if settings.get("provider_mode") != "byok":
+        return (
+            '<div class="flash flash-error"><b>本地规则模式</b>：四项能力只运行明确标注的草稿，'
+            '不能生成正式模型证据，也不能发布。请到 <a href="/settings">设置</a> 配置 BYOK 模型。</div>'
+        )
+    return (
+        '<div class="flash flash-error"><b>模型任务不可用，等待配置</b>：默认主路径要求 BYOK 模型。'
+        '请到 <a href="/settings">设置</a> 填写 OpenAI 兼容端点、模型名和 API Key；未配置前不会生成正式计划或发布。</div>'
+    )
+
+
+def latest_model_judgment(flow: dict[str, Any]) -> dict[str, Any] | None:
+    assert STORE
+    result = flow["result"]
+    expected = domain.core_digest(result)
+    for run in STORE.list_runs(flow["id"], 50):
+        meta = (run.get("output") or {}).get("_meta") or {}
+        if (
+            run.get("capability") == "judge"
+            and run.get("provider") == "byok"
+            and meta.get("core_digest") == expected
+            and int(meta.get("version", -1)) == int(result.get("version", 0))
+            and int(meta.get("revision", -1)) == int(result.get("revision", 0))
+        ):
+            output = run.get("output") or {}
+            return {
+                "verdict": output.get("verdict", ""),
+                "reason": output.get("reason", ""),
+                "model": run.get("model", ""),
+                "run_id": run.get("id", ""),
+                "request_digest": meta.get("request_digest", ""),
+                "core_digest": expected,
+                "version": int(result.get("version", 0)),
+                "revision": int(result.get("revision", 0)),
+            }
+    return None
+
+
 def page_dashboard(message: str = "", kind: str = "info") -> str:
     assert STORE
     stats = STORE.stats()
@@ -126,6 +167,7 @@ def page_dashboard(message: str = "", kind: str = "info") -> str:
 <p class="lede">把申请、核对、审批、复核和通知拆成有依赖的节点，做拓扑校验、关键路径测算和演练证据，再发布成不可变版本。</p></div>
 <a class="btn" href="/new">新建流程</a></div></section>
 {flash_block(message, kind)}
+{model_notice(settings)}
 <div class="grid grid-4">
 <div class="stat"><b>{stats["flows"]}</b><span>流程总数</span></div>
 <div class="stat"><b>{stats["published"]}</b><span>已发布</span></div>
@@ -134,7 +176,7 @@ def page_dashboard(message: str = "", kind: str = "info") -> str:
 </div>
 <div class="card"><div class="row spread"><h2>流程</h2><span class="muted small">共 {len(flows)} 个，本地持久化</span></div>{body_list}</div>
 <div class="grid grid-2"><div class="card"><h2>能做什么</h2><p>拓扑校验会拦住重名、缺失依赖、循环和多个出入口；风险评分会检查审批层级、财务角色和关键路径。发布后保存版本快照。</p></div>
-<div class="card"><h2>不做什么</h2><p>不连接真实退款系统，不执行资金动作，不把本地模拟说成真实模型结果。BYOK 只在确认发送后访问你填写的兼容端点。</p></div></div>'''
+<div class="card"><h2>不做什么</h2><p>不连接真实退款系统，不执行资金动作，不把本地规则草稿说成真实模型结果。BYOK 只在确认发送后访问你填写的兼容端点。</p></div></div>'''
     return layout("工作台", body, "dashboard", settings)
 
 
@@ -300,15 +342,20 @@ def pending_block(flow: dict[str, Any], pending: dict[str, Any] | None) -> str:
 
 def capability_forms(flow: dict[str, Any], settings: dict[str, Any]) -> str:
     remote = settings.get("provider_mode") == "byok"
+    ready = ai.model_ready(settings)
     blocks = []
     for cap in domain.CAPABILITIES:
         action = f"/flow/{flow['id']}/prepare/{cap['key']}" if remote else f"/flow/{flow['id']}/cap/{cap['key']}"
         extra = ""
         if cap["key"] == "observe":
             extra = '<label>演练输出<textarea name="output" rows="4" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>'
+        if remote:
+            label = "生成发送预览（逐步确认）" if ready else "需先配置模型"
+        else:
+            label = "运行本地规则草稿（不能发布）"
         blocks.append(
             f'''<div class="cap"><h3>{esc(cap["label"])}</h3><p>{esc(cap["hint"])}</p>
-<form method="post" action="{action}">{extra}<button class="small" type="submit">{"生成发送预览（逐步确认）" if remote else "本地运行"}</button></form></div>'''
+<form method="post" action="{action}">{extra}<button class="small" type="submit">{label}</button></form></div>'''
         )
     return f'<div class="grid grid-2">{"".join(blocks)}</div>'
 
@@ -323,13 +370,22 @@ def page_flow(
     result = flow["result"]
     settings = STORE.get_settings()  # type: ignore[union-attr]
     verification = result.get("verification", {})
+    model_review = latest_model_judgment(flow)
+    model_ready = ai.model_ready(settings)
     if result["status"] == "published" and not int(result.get("revision", 0)):
         publish = '<span class="pill status-published">已发布，修订后可发新版本</span>'
+    elif not model_ready:
+        publish = '<span class="pill risk-high">模型未配置，不能发布</span>'
+    elif not verification.get("model_supported"):
+        publish = '<span class="pill risk-medium">需模型观察证据</span>'
+    elif not model_review:
+        publish = '<span class="pill risk-medium">需模型判断当前版本</span>'
     else:
+        verdict_label = {"ready": "模型可发布", "review": "模型建议复核"}.get(model_review["verdict"], "模型阻断")
         publish = f'''<form method="post" action="/flow/{esc(flow["id"])}/act" class="row">
 <input type="hidden" name="action" value="publish">
 <input name="note" aria-label="版本备注" placeholder="版本备注（可选）" style="max-width:240px;margin:0">
-<label class="row small" style="margin:0"><input type="checkbox" name="confirm" value="1" style="width:auto;margin:0"> 确认发布</label>
+<label class="row small" style="margin:0"><input type="checkbox" name="confirm" value="1" style="width:auto;margin:0"> 确认发布（{esc(verdict_label)}）</label>
 <button class="small" type="submit">发布</button></form>'''
     archive = (
         f'''<form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="restore"><button class="ghost small" type="submit">恢复草稿</button></form>'''
@@ -344,10 +400,15 @@ def page_flow(
 <h1>{esc(result["title"])}</h1><p class="lede">{esc(result["goal"])}</p></div>
 <div class="row">{publish}{archive}<a class="btn ghost small" href="/flow/{esc(flow["id"])}/export">导出 JSON</a></div></div>
 {flash_block(message, kind)}
+{model_notice(settings)}
 <div class="grid grid-4"><div class="stat"><b>{result["metrics"]["nodes"]}</b><span>节点</span></div>
 <div class="stat"><b>{result["metrics"]["critical_path_minutes"]}</b><span>关键路径分钟</span></div>
 <div class="stat"><b>{result["metrics"]["approval_count"]}</b><span>审批节点</span></div>
-<div class="stat"><b>{esc({"ready": "可发布", "review": "待复核", "blocked": "阻断"}.get(result["decision"], result["decision"]))}</b><span>发布判断</span></div></div>
+<div class="stat"><b>{esc({"ready": "可发布", "review": "待复核", "blocked": "阻断"}.get(result["decision"], result["decision"]))}</b><span>规则判断</span></div></div>
+<div class="card"><h2>模型发布门禁</h2>
+<p class="muted">正式发布要求当前版本同时具备<b>模型观察证据</b>和<b>模型判断</b>。规则只负责拓扑、金额、路径等确定性校验；本地规则结果只作草稿。</p>
+<p>观察证据：{esc(verification.get("status", "unverified"))} · {("经模型观察流程" if verification.get("model_supported") else "非模型正式证据，不能发布")}<br>
+模型判断：{esc(model_review["verdict"] + " · " + model_review["reason"]) if model_review else "尚无绑定当前摘要的模型判断"}</p></div>
 {pending_block(flow, pending)}
 <div class="card"><div class="row spread"><h2>流程结构</h2><span class="muted small">版本 v{esc(result["version"])} · 修订 {esc(result.get("revision", 0))} · 负责人 {esc(result["owner"])}</span></div>
 <p>{path_block(result)}</p>{nodes_table(result)}</div>
@@ -359,7 +420,7 @@ def page_flow(
 <h3>回填演练结果</h3><form method="post" action="/flow/{esc(flow["id"])}/act"><input type="hidden" name="action" value="observe">
 <label>每行一个结果<textarea name="output" rows="5" placeholder="PASS 提交退款申请&#10;FAIL 主管审批 - 审批人请假"></textarea></label>
 <button class="small" type="submit">保存证据</button></form></div>
-<div class="card"><h2>能力</h2><p class="muted">本地模式使用确定性规则；BYOK 模式每次请求都展示完整消息与摘要，逐次确认后才发起一次只读工具请求。观察证据由本机按授权版本重算，模型说明只作候选。</p>{capability_forms(flow, settings)}</div>
+<div class="card"><h2>能力</h2><p class="muted">默认主路径要求 BYOK 模型：每次请求展示完整消息与摘要，逐次确认后才发起一次只读工具请求。观察证据由本机按授权版本重算；正式发布还要求当前版本的模型判断。本地规则按钮只生成明确标注的草稿，不能发布。</p>{capability_forms(flow, settings)}</div>
 <div class="grid grid-2"><div class="card"><h2>版本历史</h2>{versions_block(flow)}</div><div class="card"><h2>最近运行</h2>{runs_block(flow)}</div></div>
 <div class="card"><details><summary>修订流程内容</summary><form method="post" action="/flow/{esc(flow["id"])}/edit">
 {field("title", "流程名称", result["title"])}{field("goal", "目标", result["goal"])}
@@ -384,12 +445,13 @@ def page_settings(message: str = "", kind: str = "info") -> str:
     settings = STORE.get_settings()
     key_hint = settings.get("key_hint") or "未保存"
     byok = settings.get("provider_mode") == "byok"
-    body = f'''<h1>设置</h1><p class="lede">默认使用本地确定性能力。BYOK 仅用于把流程摘要发送到你填写的 OpenAI 兼容端点；Key 服务端加密保存，页面不显示明文。</p>
+    ready = ai.model_ready(settings)
+    body = f'''<h1>设置</h1><p class="lede">默认主路径要求 BYOK 模型：模型负责判断与解释，并用受控只读工具读取流程或演练文本；正式发布依赖模型观察和模型判断。未配置时核心任务明确不可用，本地确定性规则只作草稿。</p>
 {flash_block(message, kind)}
-<div class="card"><h2>模型运行方式</h2><form method="post" action="/settings">
-<label>模式<select name="provider_mode"><option value="local-simulation" {"selected" if not byok else ""}>本地模拟（默认，不联网）</option><option value="byok" {"selected" if byok else ""}>BYOK 模型（确认后联网）</option></select></label>
+<div class="card"><h2>模型运行方式</h2><p class="small muted">当前状态：{"模型就绪" if ready else "未就绪/等待配置"} · 已有 Key：{esc(key_hint)}</p><form method="post" action="/settings">
+<label>模式<select name="provider_mode"><option value="byok" {"selected" if byok else ""}>BYOK 模型（默认主路径，确认后联网）</option><option value="local-simulation" {"selected" if not byok else ""}>本地规则草稿（非模型正式结果，不能发布）</option></select></label>
 {field("base_url", "兼容端点", settings.get("base_url", ""), placeholder="https://api.example.com/v1")}
-{field("model_name", "模型名称", settings.get("model_name", "flow-draft-local"), placeholder="provider-model")}
+{field("model_name", "模型名称", settings.get("model_name", ""), placeholder="provider-model")}
 {field("api_key", "API Key（留空则保留已保存值）", "", kind="password", placeholder="仅写入，不回显")}
 <div class="grid grid-3">{field("timeout_seconds", "单次超时（秒，1–60）", settings["timeout_seconds"], kind="number")}
 {field("max_output_tokens", "输出上限（tokens，64–4000）", settings["max_output_tokens"], kind="number")}
@@ -408,10 +470,10 @@ def page_settings(message: str = "", kind: str = "info") -> str:
 
 def page_help() -> str:
     body = '''<h1>帮助与边界</h1><div class="card"><h2>一条退款流程怎么走</h2>
-<ol><li>新建草稿，填写单起点、单终点和有依赖的节点。</li><li>看发布前检查与风险建议，必要时修订。</li><li>生成演练顺序，把真实或合成演练的 PASS/FAIL 回填。</li><li>演练通过后勾选确认并发布，系统保存不可变版本快照。</li></ol></div>
+<ol><li>配置 BYOK 模型并新建草稿，填写单起点、单终点和有依赖的节点。</li><li>看发布前检查与风险建议，必要时修订。</li><li>用「观察」模型能力读取授权演练文本，本机按 PASS/FAIL 重算证据。</li><li>用「判断」模型能力生成绑定当前摘要/版本/修订的判断；非 blocked 时勾选确认并发布。</li></ol></div>
 <div class="card"><h2>节点格式</h2><p class="mono">名称 | 角色 | 依赖1,依赖2 | SLA分钟 | start/action/approval/end/notify</p>
 <p>依赖留空表示起点；没有后续节点表示终点。系统要求恰好一个起点和一个终点，循环依赖会被阻断。</p></div>
-<div class="card"><h2>不声称的能力</h2><ul><li>不连接真实退款、支付或工单系统。</li><li>不执行资金动作，也不替代真实审批。</li><li>本地能力是确定性规则，不是大模型。</li><li>BYOK 只验证了合成 HTTP 端点，不等于商用验收。</li><li>模型只能读取四个登记工具并解释候选；观察证据始终由本机按授权版本和 PASS/FAIL 文本重算。</li></ul></div>'''
+<div class="card"><h2>不声称的能力</h2><ul><li>不连接真实退款、支付或工单系统。</li><li>不执行资金动作，也不替代真实审批。</li><li>本地规则只生成明确标注的草稿，不是大模型结果，不能发布。</li><li>BYOK 只验证了合成 HTTP 端点，不等于商用验收。</li><li>模型只能读取四个登记工具并解释候选；观察证据始终由本机按授权版本和 PASS/FAIL 文本重算。</li></ul></div>'''
     return layout("帮助", body, "help")
 
 
@@ -526,7 +588,8 @@ class Handler(BaseHTTPRequestHandler):
                 flow = STORE.get_flow(match.group(1))
                 if not flow:
                     raise ValueError("流程不存在")
-                result = domain.act(flow, form.get("action", ""), form)
+                model_review = latest_model_judgment(flow) if form.get("action") == "publish" else None
+                result = domain.act(flow, form.get("action", ""), form, model_review=model_review)
                 STORE.update_flow(flow["id"], result)
                 if form.get("action") == "publish":
                     STORE.save_version(flow["id"], result["version"], result, form.get("note", ""))
@@ -546,11 +609,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not flow:
                     raise ValueError("流程不存在")
                 output = ai.run_local(STORE, flow, match.group(2), form)
-                if match.group(2) == "observe" and output.get("status"):
-                    result = dict(flow["result"])
-                    result["verification"] = output
-                    STORE.update_flow(flow["id"], result)
-                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', "本地能力已运行", "success"))
+                notice = "本地规则草稿已运行；不生成正式模型证据，也不能用于发布"
+                if output.get("draft"):
+                    notice += "（已标注 local-draft）"
+                return self._send(*_flash_redirect(f'/flow/{flow["id"]}', notice, "success"))
             match = re.fullmatch(r"/flow/([a-f0-9]{12})/prepare/(\w+)", path)
             if match:
                 flow = STORE.get_flow(match.group(1))
@@ -558,7 +620,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("流程不存在")
                 settings = STORE.get_settings()
                 if settings.get("provider_mode") != "byok":
-                    raise ValueError("当前不是 BYOK 模式")
+                    raise ValueError("当前是本地规则草稿模式，不能执行正式模型任务；请先到设置切换到 BYOK 并配置模型")
+                if not ai.model_ready(settings):
+                    raise ValueError("模型任务不可用，等待配置：请填写兼容端点、模型名并保存 API Key")
                 key = STORE.get_api_key()
                 result = flow["result"]
                 messages = ai.messages_for(result, match.group(2), form)
@@ -614,7 +678,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/settings/check":
                 settings = STORE.get_settings()
                 if settings.get("provider_mode") != "byok":
-                    return self._send(*_flash_redirect("/settings", "本地模式不需要连接检查", "info"))
+                    return self._send(*_flash_redirect("/settings", "本地规则模式不发起模型连接检查", "info"))
                 key = str(form.get("api_key", "")).strip() or STORE.get_api_key()
                 base_url = str(form.get("base_url", "")).strip() or settings["base_url"]
                 model.probe(base_url, key, int(settings["timeout_seconds"]))
@@ -755,9 +819,21 @@ class Handler(BaseHTTPRequestHandler):
                 "max_steps": max_steps,
             }
             usage = loop_output["_usage"]
+            binding = {
+                "provider": "byok",
+                "model": request["model"],
+                "core_digest": domain.core_digest(snapshot),
+                "version": int(snapshot.get("version", 0)),
+                "revision": int(snapshot.get("revision", 0)),
+                "request_digest": pending["send_digest"],
+            }
             verification = None
             if capability == "observe":
                 actual = domain.observe(snapshot, str(payload.get("output", "")))
+                actual["model_supported"] = True
+                actual["source"] = "model-observation"
+                actual["model"] = request["model"]
+                actual["notice"] = "模型读取授权演练文本后，本机按授权快照重算；模型声明不进入证据"
                 verification = dict(actual)
                 output = {
                     **actual,
@@ -766,16 +842,16 @@ class Handler(BaseHTTPRequestHandler):
                     "model_claim": loop_output.get("model_claim", {}),
                     "_trace": loop_output.get("_trace", []),
                     "_usage": usage,
-                    "_meta": {"provider": "byok", "model": request["model"]},
+                    "_meta": binding,
                 }
             elif capability == "judge":
                 output = domain.govern_judge(loop_output, snapshot)
                 output["_trace"] = loop_output.get("_trace", [])
                 output["_usage"] = usage
-                output["_meta"] = {"provider": "byok", "model": request["model"]}
+                output["_meta"] = binding
             else:
                 output = loop_output
-                output["_meta"] = {"provider": "byok", "model": request["model"]}
+                output["_meta"] = binding
             record = STORE.finalize_pending(
                 pending_id,
                 flow_id,
@@ -794,9 +870,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(
                     *_flash_redirect(f"/flow/{flow_id}", "模型调用期间流程已变更，结果未写入；请重新预览", "error")
                 )
-        except Exception as exc:  # noqa: BLE001 - every provider/parse failure gets a visible local fallback
+        except Exception as exc:  # noqa: BLE001 - every provider/parse failure stays a labelled draft
             fallback = domain.capability(snapshot, capability, payload)
-            verification = dict(fallback) if capability == "observe" else None
+            fallback["_meta"] = {
+                "provider": "local-draft",
+                "draft": True,
+                "formal": False,
+                "notice": "模型失败后的本地规则草稿，不更新正式证据，不能用于发布",
+            }
+            fallback["draft"] = True
             wrote = STORE.fail_pending_with_fallback(
                 pending_id,
                 flow_id,
@@ -805,11 +887,15 @@ class Handler(BaseHTTPRequestHandler):
                 capability=capability,
                 payload=payload,
                 fallback=fallback,
-                verification=verification,
+                verification=None,
             )
-            suffix = "" if wrote else "；流程已变更，回退结果也未写入"
+            suffix = "" if wrote else "；流程已变更，草稿也未写入"
             return self._send(
-                *_flash_redirect(f"/flow/{flow_id}", f"模型失败，已回退本地能力：{exc}{suffix}", "error")
+                *_flash_redirect(
+                    f"/flow/{flow_id}",
+                    f"模型失败，未生成正式结果；已记录明确标注的本地草稿（不能发布）：{exc}{suffix}",
+                    "error",
+                )
             )
         return self._send(*_flash_redirect(f"/flow/{flow_id}", "模型调用完成，结果已保存", "success"))
 

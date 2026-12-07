@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.5.0
+
+- 核心主路径模型化：新建数据库默认 `byok`，未配置模型时四项能力与正式发布都明确不可用，不再静默运行本地正式结果。
+- 正式发布新增双重门禁：当前版本必须同时具备 `observe` 模型观察证据（`model_supported=true`）和 `judge` 模型判断；模型判断绑定 `core_digest`、版本和修订，`blocked` 直接拒绝，`ready/review` 才允许用户确认发布。
+- 发布结果写入 `publication_gate`（模型、判断、原因、运行 ID、请求摘要、核心摘要），随后递增版本并保存不可变快照。
+- 本地规则改为 `provider=local-draft`、`draft=true`；本地 `act?action=observe` 只生成草稿，不更新正式证据，不能发布。
+- 模型失败或非法输出只写明确标注的 `local-draft`，不更新证据、不伪造发布；旧流程和旧证据保留，可重新发起。
+- 新增 `core_digest`、发布门禁测试、两组合规判断不同结果、非法输出重试、失败保留证据；新增 `scripts/model_core_evidence.py` 与 `model-core-evidence` CI job。
+- UI 增加模型不可用提示、发布门禁说明、模型证据/判断状态；移动端与键盘主流程改为先配置模型并完成观察 + 判断后发布。
+
 ## 0.4.1
 
 - FD-R5：每日 BYOK 预算改为按实际确认发送的 `attempted_at` 统计，不再按预览 `created_at`；跨 UTC 日待确认请求归入实际授权日。

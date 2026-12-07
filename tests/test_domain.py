@@ -15,6 +15,30 @@ def flow(**overrides):
     return payload
 
 
+def model_review(result, verdict="review"):
+    return {
+        "verdict": verdict,
+        "reason": "合成模型判断",
+        "model": "synthetic",
+        "run_id": "run0000000000",
+        "request_digest": "0" * 64,
+        "core_digest": domain.core_digest(result),
+        "version": int(result.get("version", 0)),
+        "revision": int(result.get("revision", 0)),
+    }
+
+
+def model_observed(result):
+    observed = domain.act(
+        {"result": result},
+        "observe",
+        {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+    )
+    observed["verification"]["model_supported"] = True
+    observed["verification"]["source"] = "model-observation"
+    return observed
+
+
 class FlowDraftDomainTest(unittest.TestCase):
     def test_legacy_topological_order(self):
         result = domain.create({"title": "t", "goal": "g", "steps": "a\nb | a\nc | b"})
@@ -79,38 +103,50 @@ class FlowDraftDomainTest(unittest.TestCase):
             domain.act({"result": result}, "publish", {})
         with self.assertRaisesRegex(ValueError, "演练证据"):
             domain.act({"result": result}, "publish", {"confirm": "1"})
-        observed = domain.act(
-            {"result": result},
-            "observe",
-            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
+        observed = model_observed(result)
+        published = domain.act(
+            {"result": observed}, "publish", {"confirm": "1", "note": "首发"}, model_review=model_review(observed)
         )
-        published = domain.act({"result": observed}, "publish", {"confirm": "1", "note": "首发"})
         self.assertEqual(published["version"], 1)
         self.assertEqual(published["status"], "published")
+        self.assertEqual(published["publication_gate"]["provider"], "model")
         with self.assertRaisesRegex(ValueError, "已发布"):
-            domain.act({"result": published}, "publish", {"confirm": "1"})
+            domain.act(
+                {"result": published}, "publish", {"confirm": "1"}, model_review=model_review(published)
+            )
+
+    def test_publish_requires_model_observation_and_judgment(self):
+        result = domain.create(flow())
+        local = domain.act(
+            {"result": result}, "observe", {"output": "\n".join(f"PASS {name}" for name in result["order"])}
+        )
+        with self.assertRaisesRegex(ValueError, "模型观察"):
+            domain.act({"result": local}, "publish", {"confirm": "1"}, model_review=model_review(local))
+        observed = model_observed(result)
+        with self.assertRaisesRegex(ValueError, "模型判断"):
+            domain.act({"result": observed}, "publish", {"confirm": "1"})
+        with self.assertRaisesRegex(ValueError, "旧流程摘要"):
+            stale_review = model_review(observed)
+            stale_review["core_digest"] = "f" * 64
+            domain.act({"result": observed}, "publish", {"confirm": "1"}, model_review=stale_review)
+        with self.assertRaisesRegex(ValueError, "阻断"):
+            domain.act(
+                {"result": observed}, "publish", {"confirm": "1"}, model_review=model_review(observed, "blocked")
+            )
 
     def test_publish_rejects_stale_evidence(self):
         result = domain.create(flow())
-        observed = domain.act(
-            {"result": result},
-            "observe",
-            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
-        )
+        observed = model_observed(result)
         stale = dict(observed)
         stale["verification"] = dict(observed["verification"])
         stale["verification"]["order"] = list(reversed(observed["order"]))
         with self.assertRaisesRegex(ValueError, "节点顺序"):
-            domain.act({"result": stale}, "publish", {"confirm": "1"})
+            domain.act({"result": stale}, "publish", {"confirm": "1"}, model_review=model_review(stale))
 
     def test_revise_then_publish_v2(self):
         result = domain.create(flow())
-        observed = domain.act(
-            {"result": result},
-            "observe",
-            {"output": "\n".join(f"PASS {name}" for name in result["order"])},
-        )
-        published = domain.act({"result": observed}, "publish", {"confirm": "1"})
+        observed = model_observed(result)
+        published = domain.act({"result": observed}, "publish", {"confirm": "1"}, model_review=model_review(observed))
         revised = domain.revise({"result": published}, flow(goal="新的目标"))
         self.assertEqual(revised["status"], "draft")
         self.assertEqual(revised["version"], 1)
@@ -118,12 +154,8 @@ class FlowDraftDomainTest(unittest.TestCase):
         self.assertEqual(revised["verification"]["status"], "unverified")
         with self.assertRaisesRegex(ValueError, "演练证据"):
             domain.act({"result": revised}, "publish", {"confirm": "1"})
-        observed2 = domain.act(
-            {"result": revised},
-            "observe",
-            {"output": "\n".join(f"PASS {name}" for name in revised["order"])},
-        )
-        v2 = domain.act({"result": observed2}, "publish", {"confirm": "1"})
+        observed2 = model_observed(revised)
+        v2 = domain.act({"result": observed2}, "publish", {"confirm": "1"}, model_review=model_review(observed2))
         self.assertEqual(v2["version"], 2)
 
     def test_simulation_is_cumulative(self):
